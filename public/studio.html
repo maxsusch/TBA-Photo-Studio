@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Photo Studio — Примерочная и Галерея</title>
+  
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            studio: {
+              900: '#0c0d10',
+              850: '#12141a',
+              800: '#181a22',
+              750: '#1f222e',
+              700: '#272b3a',
+              600: '#383e52',
+              accent: '#6366f1',
+              accentHover: '#4f46e5',
+              cyan: '#06b6d4',
+              emerald: '#10b981'
+            }
+          },
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif']
+          }
+        }
+      }
+    }
+  </script>
+
+  <!-- Google Fonts: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <!-- Современный Three.js r170 (поддержка KHR_mesh_quantization и Blender 5.2 GLB) -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body class="bg-studio-900 text-slate-200 font-sans h-screen overflow-hidden select-none flex flex-col">
+
+  <!-- TOP APP HEADER (MAIN STUDIO: TRY-ON + GALLERY) -->
+  <header class="h-14 bg-studio-850 border-b border-studio-700/60 px-4 flex items-center justify-between gap-3 z-20 shrink-0">
+    <div class="flex items-center space-x-3 min-w-0">
+      <a href="/" title="На главную" class="px-2.5 py-1.5 rounded-lg bg-studio-800 border border-studio-700 hover:border-cyan-500/60 text-slate-300 hover:text-white text-xs font-medium transition flex items-center gap-1.5 shrink-0">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg>
+        <span class="hidden sm:inline">Главная</span>
+      </a>
+      <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-cyan-500 flex items-center justify-center text-white shadow-lg shadow-indigo-500/20 font-bold text-sm shrink-0">
+        AI
+      </div>
+      <div class="min-w-0">
+        <h1 class="text-sm font-bold tracking-wide text-white flex items-center gap-2 truncate">
+          AI PHOTO STUDIO <span class="hidden md:inline text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-medium border border-emerald-500/30">LIGHT LOCK 5500K</span>
+        </h1>
+        <p class="text-[10px] text-slate-400 truncate">Виртуальная примерка одежды и галерея библиотеки</p>
+      </div>
+    </div>
+
+    <!-- TAB SWITCHER: ПРИМЕРОЧНАЯ / ГАЛЕРЕЯ -->
+    <nav class="flex items-center bg-studio-900/90 border border-studio-700/80 rounded-xl p-1 gap-1 shrink-0" aria-label="Разделы студии">
+      <button type="button" id="tabBtnTryon" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition bg-indigo-600 text-white shadow shadow-indigo-500/30 flex items-center gap-1.5">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z"></path></svg>
+        <span>Примерочная</span>
+        <span id="libraryCountBadge" class="text-[10px] px-1.5 py-0.2 rounded-full bg-white/20 text-white font-mono">0</span>
+      </button>
+      <button type="button" id="tabBtnGallery" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition text-slate-400 hover:text-white hover:bg-studio-800 flex items-center gap-1.5">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg>
+        <span>Галерея</span>
+        <span id="galleryCountBadge" class="text-[10px] px-1.5 py-0.2 rounded-full bg-studio-750 text-indigo-300 font-mono">0</span>
+      </button>
+    </nav>
+
+    <div class="flex items-center space-x-2 text-xs shrink-0">
+      <div id="serverStatusBadge" class="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-studio-800 border border-studio-700 text-slate-400">
+        <span id="serverStatusDot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+        <span id="serverStatusText" class="text-[11px] font-medium">Локальный режим</span>
+      </div>
+
+      <a href="/models.html" class="px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-500/40 text-cyan-200 font-semibold transition flex items-center gap-1.5">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"></path></svg>
+        <span class="hidden sm:inline">3D-модели</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- MAIN APP CONTAINER: TAB 2 (VIRTUAL TRY-ON / ПРИМЕРОЧНАЯ) -->
+  <div id="tryonTabView" class="flex-1 flex overflow-hidden relative bg-studio-900">
+
+    <!-- LEFT SIDEBAR: SAVED MODELS LIBRARY -->
+    <aside class="w-80 md:w-88 bg-studio-850/95 border-r border-studio-700/60 flex flex-col z-10 shrink-0">
+      <div class="p-4 border-b border-studio-700/50 space-y-3">
+        <div class="flex items-center justify-between">
+          <div>
+            <h2 class="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-2">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg>
+              Библиотека моделей
+            </h2>
+            <p class="text-[11px] text-slate-400 mt-0.5">Выберите живую модель из library/</p>
+          </div>
+          <button type="button" id="refreshLibraryBtn" title="Обновить список из папки library/" class="p-1.5 rounded-lg bg-studio-800 border border-studio-700 text-slate-300 hover:text-cyan-300 hover:border-cyan-500/50 transition">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
+          </button>
+        </div>
+
+        <!-- Library filter pills -->
+        <div class="grid grid-cols-3 gap-1 bg-studio-900 p-1 rounded-lg border border-studio-700/60 text-[11px]">
+          <button type="button" class="lib-filter-btn py-1 rounded-md bg-indigo-600 text-white font-medium transition" data-filter="model">Модели</button>
+          <button type="button" class="lib-filter-btn py-1 rounded-md text-slate-400 hover:text-white transition" data-filter="tryon">Примерки</button>
+          <button type="button" class="lib-filter-btn py-1 rounded-md text-slate-400 hover:text-white transition" data-filter="all">Все</button>
+        </div>
+      </div>
+
+      <!-- Models Grid -->
+      <div id="tryonLibraryGrid" class="p-3 grid grid-cols-2 gap-2.5 overflow-y-auto flex-1 content-start">
+        <div class="col-span-2 text-xs text-slate-500 italic text-center py-8">Загрузка моделей...</div>
+      </div>
+
+      <!-- Quick upload custom model photo -->
+      <div class="p-3 border-t border-studio-700/50 bg-studio-850">
+        <label for="customModelUpload" class="w-full py-2 px-3 rounded-lg bg-studio-800 border border-dashed border-studio-600 hover:border-cyan-500 text-slate-300 hover:text-cyan-300 text-xs font-medium transition cursor-pointer flex items-center justify-center gap-2">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path></svg>
+          <span>Загрузить своё фото модели</span>
+          <input type="file" id="customModelUpload" accept="image/jpeg,image/png,image/webp" class="hidden" />
+        </label>
+      </div>
+    </aside>
+
+    <!-- CENTER STAGE: MODEL + GARMENT -> TRY-ON RESULT -->
+    <main class="flex-1 overflow-y-auto p-5 bg-gradient-to-b from-[#161822] to-[#0d0e14] flex flex-col gap-4">
+      <div class="flex items-center justify-between gap-3">
+        <div>
+          <h2 class="text-sm font-bold text-white tracking-wide">Виртуальная примерочная (Light Lock 5500K)</h2>
+          <p class="text-[11px] text-slate-400">Выберите модель слева, загрузите вещь справа и запустите примерку</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <span id="tryonStatusPill" class="hidden text-[11px] px-2.5 py-1 rounded-full bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 font-medium"></span>
+          <a id="tryonDownloadBtn" href="#" download class="hidden px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition flex items-center gap-1.5">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
+            Скачать результат
+          </a>
+        </div>
+      </div>
+
+      <!-- 3-Card Stage -->
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 flex-1 min-h-[420px]">
+        <!-- Card 1: Selected Model -->
+        <div class="bg-studio-850/90 border border-studio-700/70 rounded-2xl p-3 flex flex-col gap-2">
+          <div class="flex items-center justify-between px-1">
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-300">1. Модель</span>
+            <span id="tryonModelName" class="text-[10px] font-mono text-slate-500 truncate max-w-[160px]">Не выбрана</span>
+          </div>
+          <div class="flex-1 rounded-xl bg-studio-900 border border-studio-700/60 overflow-hidden flex items-center justify-center min-h-[300px]">
+            <img id="tryonModelPreview" src="" alt="Выбранная модель" class="w-full h-full object-contain hidden" />
+            <div id="tryonModelEmpty" class="text-center p-4 text-slate-500 text-xs space-y-2">
+              <svg class="w-10 h-10 mx-auto text-studio-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path></svg>
+              <p>Выберите модель из библиотеки слева</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Card 2: Selected Garment -->
+        <div class="bg-studio-850/90 border border-studio-700/70 rounded-2xl p-3 flex flex-col gap-2">
+          <div class="flex items-center justify-between px-1">
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-300">2. Одежда</span>
+            <span id="tryonGarmentName" class="text-[10px] font-mono text-slate-500 truncate max-w-[160px]">Не загружена</span>
+          </div>
+          <div class="flex-1 rounded-xl bg-studio-900 border border-studio-700/60 overflow-hidden flex items-center justify-center min-h-[300px]">
+            <img id="tryonGarmentPreview" src="" alt="Загруженная одежда" class="w-full h-full object-contain hidden" />
+            <div id="tryonGarmentEmpty" class="text-center p-4 text-slate-500 text-xs space-y-2">
+              <svg class="w-10 h-10 mx-auto text-studio-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z"></path></svg>
+              <p>Загрузите фото вещи на панели справа</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Card 3: Result -->
+        <div class="bg-studio-850/90 border border-cyan-500/40 rounded-2xl p-3 flex flex-col gap-2 shadow-lg shadow-cyan-950/20">
+          <div class="flex items-center justify-between px-1">
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-cyan-400">3. Результат примерки</span>
+            <span id="tryonResultMeta" class="text-[10px] font-mono text-slate-500 truncate max-w-[160px]">Ожидание</span>
+          </div>
+          <div class="flex-1 rounded-xl bg-studio-900 border border-studio-700/60 overflow-hidden flex items-center justify-center min-h-[300px] relative">
+            <img id="tryonResultPreview" src="" alt="Результат примерки" class="w-full h-full object-contain hidden" />
+            <div id="tryonResultLoading" class="hidden flex-col items-center gap-3 text-center p-4">
+              <svg class="w-10 h-10 text-cyan-400 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+              </svg>
+              <p class="text-xs text-cyan-300 font-medium">Выполняется виртуальная примерка...</p>
+              <p class="text-[11px] text-slate-500">Обычно занимает 20–45 сек</p>
+            </div>
+            <div id="tryonResultEmpty" class="text-center p-4 text-slate-500 text-xs space-y-2">
+              <svg class="w-10 h-10 mx-auto text-studio-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z"></path></svg>
+              <p>Готовое фото появится здесь и сохранится в <code class="text-slate-400">library/</code></p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Recent Try-on Error Banner -->
+      <div id="tryonErrorBox" class="hidden rounded-xl bg-rose-950/50 border border-rose-500/40 px-4 py-2.5 text-xs text-rose-200 flex items-center justify-between gap-3">
+        <span id="tryonErrorText"></span>
+        <button type="button" onclick="document.getElementById('tryonErrorBox').classList.add('hidden')" class="text-rose-400 hover:text-white shrink-0">✕</button>
+      </div>
+    </main>
+
+    <!-- RIGHT SIDEBAR: GARMENT UPLOAD & VTON CONTROLS -->
+    <aside class="w-80 md:w-84 bg-studio-850/95 border-l border-studio-700/60 flex flex-col z-10 shrink-0 overflow-y-auto">
+      <div class="p-4 border-b border-studio-700/50">
+        <h2 class="text-xs font-bold uppercase tracking-wider text-indigo-400 flex items-center gap-2">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path></svg>
+          Параметры примерки
+        </h2>
+        <p class="text-[11px] text-slate-400 mt-0.5">Загрузите вещь и выберите VTON-движок</p>
+      </div>
+
+      <div class="p-4 space-y-5 flex-1">
+        <!-- Garment Dropzone -->
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <label class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Фото одежды</label>
+            <button type="button" id="clearGarmentBtn" class="hidden text-[11px] text-rose-400 hover:text-rose-300">Очистить</button>
+          </div>
+          <label id="garmentDropzone" for="garmentFileInput" class="block rounded-xl border-2 border-dashed border-studio-600 hover:border-indigo-500 bg-studio-900/70 hover:bg-studio-800/60 transition cursor-pointer p-5 text-center space-y-2">
+            <svg class="w-8 h-8 mx-auto text-indigo-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
+            <div class="text-xs font-medium text-slate-200">Нажмите или перетащите фото</div>
+            <div class="text-[10px] text-slate-500">JPG, PNG, WEBP — лучше на ровном светлом фоне</div>
+            <input type="file" id="garmentFileInput" accept="image/jpeg,image/png,image/webp" class="hidden" />
+          </label>
+          <label class="flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer pt-0.5 select-none">
+            <input type="checkbox" id="autoAnalyzeGarmentToggle" checked class="rounded border-studio-600 bg-studio-900 text-indigo-500 focus:ring-indigo-500/40" />
+            <span>Автоопределять категорию и описание (AI)</span>
+          </label>
+        </div>
+
+        <!-- Category selector -->
+        <div class="space-y-2">
+          <label class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block">Категория вещи</label>
+          <div class="grid grid-cols-1 gap-1.5" id="garmentCategoryGroup">
+            <button type="button" data-cat="upper_body" class="cat-btn text-xs py-2 px-3 rounded-lg bg-indigo-600 border border-indigo-500 text-white font-medium text-left flex items-center justify-between transition">
+              <span>Верх</span>
+              <span class="text-[10px] opacity-80">футболка, рубашка, куртка</span>
+            </button>
+            <button type="button" data-cat="lower_body" class="cat-btn text-xs py-2 px-3 rounded-lg bg-studio-800 border border-studio-700 hover:border-slate-500 text-slate-300 font-medium text-left flex items-center justify-between transition">
+              <span>Низ</span>
+              <span class="text-[10px] text-slate-500">брюки, джинсы, юбка</span>
+            </button>
+            <button type="button" data-cat="dresses" class="cat-btn text-xs py-2 px-3 rounded-lg bg-studio-800 border border-studio-700 hover:border-slate-500 text-slate-300 font-medium text-left flex items-center justify-between transition">
+              <span>Платье / Образ</span>
+              <span class="text-[10px] text-slate-500">цельное изделие</span>
+            </button>
+            <button type="button" data-cat="footwear" class="cat-btn text-xs py-2 px-3 rounded-lg bg-studio-800 border border-studio-700 hover:border-slate-500 text-slate-300 font-medium text-left flex items-center justify-between transition">
+              <span>Обувь</span>
+              <span class="text-[10px] text-slate-500">кроссовки, ботинки, туфли</span>
+            </button>
+            <button type="button" data-cat="accessories" class="cat-btn text-xs py-2 px-3 rounded-lg bg-studio-800 border border-studio-700 hover:border-slate-500 text-slate-300 font-medium text-left flex items-center justify-between transition">
+              <span>Аксессуары</span>
+              <span class="text-[10px] text-slate-500">сумка, очки, головной убор</span>
+            </button>
+          </div>
+          <p id="categoryProviderHint" class="hidden text-[10px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/25 rounded-lg px-2.5 py-1.5">
+            Для обуви и аксессуаров автоматически используется Gemini Image (IDM-VTON / FASHN работают только с одеждой).
+          </p>
+        </div>
+
+        <!-- Optional Garment Description -->
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <label for="tryonGarmentDesc" class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Описание вещи</label>
+            <button id="analyzeGarmentBtn" type="button" title="Определить категорию и создать EN-описание по фото (Vision AI)" class="text-[10px] px-2 py-0.5 rounded-md bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-500/40 text-cyan-300 font-medium transition flex items-center gap-1 shrink-0 disabled:opacity-50">
+              <svg id="analyzeGarmentSpinner" class="w-3 h-3 animate-spin hidden" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+              </svg>
+              <span id="analyzeGarmentBtnText">✨ Авто-описать</span>
+            </button>
+          </div>
+          <input type="text" id="tryonGarmentDesc" placeholder="напр.: black oversized wool blazer" class="w-full bg-studio-900 border border-studio-700 rounded-lg px-2.5 py-2 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500" />
+          <p id="tryonGarmentVisionMeta" class="text-[10px] text-slate-500">Помогает IDM-VTON и Gemini точнее передать ткань и крой.</p>
+        </div>
+
+        <!-- VTON Provider -->
+        <div class="space-y-1.5">
+          <label for="tryonProvider" class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block">Провайдер примерки</label>
+          <select id="tryonProvider" class="w-full bg-studio-900 border border-indigo-500/40 rounded-lg px-2.5 py-2 text-xs text-indigo-200 focus:outline-none focus:border-indigo-400">
+            <option value="hf">Hugging Face (IDM-VTON — бесплатно)</option>
+            <option value="fal">Fal.ai (FASHN Try-On v1.6)</option>
+            <option value="gemini">Gemini Image (Nano Banana 2)</option>
+          </select>
+        </div>
+
+        <!-- Submit Button -->
+        <button id="runTryonBtn" type="button" class="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-500 via-purple-500 to-cyan-500 hover:from-indigo-400 hover:to-cyan-400 text-white font-semibold text-xs shadow-lg shadow-indigo-500/25 transition flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed">
+          <svg id="tryonSpinner" class="w-4 h-4 animate-spin hidden" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+          </svg>
+          <span id="tryonBtnText">Примерить вещь (VTON)</span>
+        </button>
+
+        <div class="rounded-xl bg-studio-800/60 border border-studio-700/60 p-3 text-[11px] text-slate-400 space-y-1">
+          <div class="font-semibold text-slate-300">Совет для лучшей посадки</div>
+          <p>Используйте фото вещи на белом/сером фоне в анфас. Для верхней одежды лучше выбирать модель с однотонным облегающим базовым слоем.</p>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- MAIN APP CONTAINER: TAB 3 (GALLERY / ГАЛЕРЕЯ БИБЛИОТЕКИ) -->
+  <div id="galleryTabView" class="flex-1 hidden overflow-hidden relative bg-gradient-to-b from-[#161822] to-[#0d0e14] flex-col">
+    <!-- Gallery Toolbar -->
+    <div class="px-5 py-4 border-b border-studio-700/60 bg-studio-850/90 flex flex-wrap items-center justify-between gap-3 shrink-0">
+      <div>
+        <h2 class="text-sm font-bold text-white tracking-wide flex items-center gap-2">
+          <svg class="w-4 h-4 text-cyan-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg>
+          Галерея библиотеки (<code class="text-cyan-300 text-xs">library/</code>)
+        </h2>
+        <p class="text-[11px] text-slate-400 mt-0.5">Просмотр, переименование и удаление сохранённых моделей и примерок</p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2.5">
+        <!-- Search -->
+        <div class="relative">
+          <svg class="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z"></path></svg>
+          <input type="text" id="gallerySearchInput" placeholder="Поиск по имени..." class="pl-8 pr-3 py-1.5 w-48 sm:w-56 rounded-lg bg-studio-900 border border-studio-700 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500 transition">
+        </div>
+
+        <!-- Filter pills -->
+        <div class="flex items-center bg-studio-900 p-1 rounded-lg border border-studio-700/70 text-[11px] gap-1">
+          <button type="button" class="gallery-filter-btn px-2.5 py-1 rounded-md bg-indigo-600 text-white font-medium transition" data-filter="all">Все</button>
+          <button type="button" class="gallery-filter-btn px-2.5 py-1 rounded-md text-slate-400 hover:text-white transition" data-filter="model">Модели</button>
+          <button type="button" class="gallery-filter-btn px-2.5 py-1 rounded-md text-slate-400 hover:text-white transition" data-filter="tryon">Примерки</button>
+        </div>
+
+        <!-- Refresh -->
+        <button type="button" id="refreshGalleryBtn" title="Обновить галерею" class="px-3 py-1.5 rounded-lg bg-studio-800 border border-studio-700 hover:border-cyan-500/60 text-slate-200 hover:text-cyan-300 text-xs font-medium transition flex items-center gap-1.5">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
+          <span>Обновить</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Gallery Grid -->
+    <div id="galleryMainGrid" class="flex-1 overflow-y-auto p-5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 content-start">
+      <div class="col-span-full text-xs text-slate-500 italic text-center py-12">Загрузка галереи...</div>
+    </div>
+
+    <!-- Status footer -->
+    <div class="px-5 py-2 border-t border-studio-700/50 bg-studio-850/80 flex items-center justify-between text-[11px] text-slate-400 shrink-0">
+      <span id="gallerySummaryText">0 файлов</span>
+      <span class="hidden sm:inline text-slate-500">Клик по карточке — просмотр на весь экран (← / → / Esc)</span>
+    </div>
+  </div>
+
+  <!-- GALLERY LIGHTBOX VIEWER MODAL -->
+  <div id="galleryLightboxModal" class="fixed inset-0 bg-black/90 backdrop-blur-sm z-50 hidden items-center justify-center p-4">
+    <div class="bg-studio-850 border border-studio-700 rounded-2xl max-w-5xl w-full h-[90vh] overflow-hidden shadow-2xl flex flex-col">
+      <div class="px-5 py-3 border-b border-studio-700 flex items-center justify-between gap-3 shrink-0">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <span id="lightboxTypeBadge" class="text-[10px] px-2 py-0.5 rounded bg-indigo-600/85 text-white font-semibold shrink-0">МОДЕЛЬ</span>
+            <h3 id="lightboxFilename" class="text-sm font-bold text-white truncate font-mono">—</h3>
+          </div>
+          <p id="lightboxMeta" class="text-[11px] text-slate-400 mt-0.5">—</p>
+        </div>
+        <button id="closeLightboxBtn" type="button" title="Закрыть (Esc)" class="p-1.5 rounded-lg bg-studio-800 text-slate-400 hover:text-white transition shrink-0">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+        </button>
+      </div>
+
+      <div class="relative flex-1 bg-[#0b0c12] flex items-center justify-center overflow-hidden p-4">
+        <button id="lightboxPrevBtn" type="button" title="Предыдущее (←)" class="absolute left-3 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-black/60 hover:bg-indigo-600 border border-white/15 text-white transition z-10 disabled:opacity-30">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg>
+        </button>
+        <img id="lightboxImage" src="" alt="Просмотр" class="max-w-full max-h-full object-contain rounded-lg shadow-2xl" />
+        <button id="lightboxNextBtn" type="button" title="Следующее (→)" class="absolute right-3 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-black/60 hover:bg-indigo-600 border border-white/15 text-white transition z-10 disabled:opacity-30">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+        </button>
+      </div>
+
+      <div class="px-5 py-3 border-t border-studio-700 bg-studio-900/70 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <span id="lightboxCounter" class="text-[11px] font-mono text-slate-400">1 / 1</span>
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="lightboxUseInTryonBtn" type="button" class="px-3.5 py-1.5 rounded-lg bg-cyan-600/25 hover:bg-cyan-600/40 border border-cyan-500/40 text-cyan-200 text-xs font-semibold transition">
+            В примерочную
+          </button>
+          <button id="lightboxRenameBtn" type="button" class="px-3.5 py-1.5 rounded-lg bg-studio-800 hover:bg-studio-700 border border-studio-600 text-slate-200 text-xs font-semibold transition">
+            Переименовать
+          </button>
+          <a id="lightboxDownloadLink" href="#" download class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition">
+            Скачать
+          </a>
+          <button id="lightboxDeleteBtn" type="button" class="px-3.5 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/40 border border-rose-500/40 text-rose-300 text-xs font-semibold transition">
+            Удалить
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- GALLERY RENAME MODAL -->
+  <div id="galleryRenameModal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[60] hidden items-center justify-center p-4">
+    <div class="bg-studio-850 border border-studio-700 rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
+      <div class="px-5 py-3.5 border-b border-studio-700 flex items-center justify-between">
+        <h3 class="text-sm font-bold text-white">Переименовать файл</h3>
+        <button id="closeRenameModalBtn" type="button" class="p-1 rounded-lg bg-studio-800 text-slate-400 hover:text-white transition">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+        </button>
+      </div>
+      <form id="galleryRenameForm" class="p-5 space-y-3">
+        <div>
+          <label for="galleryRenameInput" class="text-[11px] text-slate-400 block mb-1.5">Новое имя (расширение сохранится автоматически)</label>
+          <div class="flex items-center gap-1.5">
+            <input id="galleryRenameInput" type="text" maxlength="80" autocomplete="off" class="flex-1 bg-studio-900 border border-studio-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-cyan-500 font-mono">
+            <span id="galleryRenameExtBadge" class="px-2 py-2 rounded-lg bg-studio-800 border border-studio-700 text-xs font-mono text-slate-400 shrink-0">.jpg</span>
+          </div>
+          <p id="galleryRenameError" class="hidden text-[11px] text-rose-400 mt-1.5"></p>
+        </div>
+        <div class="flex items-center justify-end gap-2 pt-2">
+          <button id="cancelRenameBtn" type="button" class="px-3.5 py-1.5 rounded-lg bg-studio-800 border border-studio-700 text-slate-300 hover:text-white text-xs font-medium transition">Отмена</button>
+          <button id="submitRenameBtn" type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition">Сохранить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- GALLERY DELETE CONFIRM MODAL -->
+  <div id="galleryDeleteModal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[60] hidden items-center justify-center p-4">
+    <div class="bg-studio-850 border border-rose-500/40 rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
+      <div class="px-5 py-3.5 border-b border-studio-700 flex items-center justify-between">
+        <h3 class="text-sm font-bold text-rose-300">Удалить файл из library/?</h3>
+        <button id="closeDeleteModalBtn" type="button" class="p-1 rounded-lg bg-studio-800 text-slate-400 hover:text-white transition">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+        </button>
+      </div>
+      <div class="p-5 space-y-4">
+        <div class="flex items-center gap-3">
+          <img id="deletePreviewThumb" src="" alt="" class="w-16 h-20 rounded-lg object-cover border border-studio-700 bg-studio-900 shrink-0">
+          <div class="min-w-0">
+            <div id="deleteFilenameText" class="text-xs font-mono text-white break-all">—</div>
+            <p class="text-[11px] text-slate-400 mt-1">Файл будет удалён с диска без возможности восстановления.</p>
+          </div>
+        </div>
+        <div class="flex items-center justify-end gap-2">
+          <button id="cancelDeleteBtn" type="button" class="px-3.5 py-1.5 rounded-lg bg-studio-800 border border-studio-700 text-slate-300 hover:text-white text-xs font-medium transition">Отмена</button>
+          <button id="confirmDeleteBtn" type="button" class="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition">Удалить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST NOTIFICATION -->
+  <div id="toast" class="fixed bottom-6 right-6 glass-panel border border-emerald-500/40 text-emerald-300 px-4 py-2.5 rounded-xl text-xs shadow-2xl flex items-center gap-2 transform translate-y-20 opacity-0 transition-all duration-300 z-50 pointer-events-none">
+    <svg class="w-4 h-4 text-emerald-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
+    <span id="toastMsg">Пресет сохранен успешно!</span>
+  </div>
+
+  <script type="module" src="/js/studio-page.js"></script>
+</body>
+</html>

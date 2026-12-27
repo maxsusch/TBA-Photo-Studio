@@ -1,0 +1,19 @@
+# Секреты (НЕ коммитить и НЕ передавать публично)
+.env
+.env.local
+.env.*.local
+
+# Зависимости
+node_modules/
+
+# Логи и системные файлы
+*.log
+.DS_Store
+Thumbs.db
+
+# Локальные сгенерированные фото (убрать строку, если нужно хранить в Git)
+library/*.jpg
+library/*.jpeg
+library/*.png
+library/*.webp
+!library/.gitkeep
