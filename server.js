@@ -105,13 +105,233 @@ app.use(express.json({ limit: '25mb' }));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const ASSETS_DIR = path.join(PUBLIC_DIR, 'assets');
 const LIBRARY_DIR = path.join(__dirname, 'library');
+const CONFIG_DIR = path.join(__dirname, 'config');
+const LIGHTING_FILE = path.join(CONFIG_DIR, 'lighting.json');
 
 // Автоматически создаем нужные папки, если их ещё нет
-[PUBLIC_DIR, ASSETS_DIR, LIBRARY_DIR].forEach((dir) => {
+[PUBLIC_DIR, ASSETS_DIR, LIBRARY_DIR, CONFIG_DIR].forEach((dir) => {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
 });
+
+// =========================================================================
+// СИСТЕМА УПРАВЛЕНИЯ СХЕМОЙ СВЕТА (LIGHT LOCK — config/lighting.json)
+// =========================================================================
+const DEFAULT_LIGHTING_PRESETS = [
+  {
+    id: 'catalog_5500k',
+    name: 'Каталог 5500K (База)',
+    builtin: true,
+    config: {
+      name: 'Каталог 5500K (База)',
+      kelvin: 5500,
+      exposure: 1.1,
+      backgroundColor: '#11131a',
+      backgroundLabel: 'neutral light-grey',
+      floorColor: '#161923',
+      floorRoughness: 0.75,
+      hemi: { intensity: 0.65, skyColor: '#f8fafc', groundColor: '#1e293b' },
+      key: { enabled: true, color: '#fffcf5', intensity: 1.15, azimuth: 42, elevation: 40, distance: 4.1, softness: 0.7 },
+      fill: { enabled: true, color: '#e0f2fe', intensity: 0.55, azimuth: -50, elevation: 26, distance: 4.0 },
+      rim: { enabled: true, color: '#ffffff', intensity: 0.7, azimuth: 180, elevation: 42, distance: 3.6 }
+    }
+  },
+  {
+    id: 'ecom_white',
+    name: 'Белая циклорама (E-Com)',
+    builtin: true,
+    config: {
+      name: 'Белая циклорама (E-Com)',
+      kelvin: 5600,
+      exposure: 1.28,
+      backgroundColor: '#e5e7eb',
+      backgroundLabel: 'pure white seamless',
+      floorColor: '#d1d5db',
+      floorRoughness: 0.65,
+      hemi: { intensity: 0.95, skyColor: '#ffffff', groundColor: '#cbd5e1' },
+      key: { enabled: true, color: '#ffffff', intensity: 1.25, azimuth: 28, elevation: 38, distance: 4.2, softness: 0.9 },
+      fill: { enabled: true, color: '#f8fafc', intensity: 0.85, azimuth: -35, elevation: 28, distance: 4.0 },
+      rim: { enabled: true, color: '#ffffff', intensity: 0.55, azimuth: 180, elevation: 45, distance: 3.8 }
+    }
+  },
+  {
+    id: 'editorial_contrast',
+    name: 'Editorial Контраст',
+    builtin: true,
+    config: {
+      name: 'Editorial Контраст',
+      kelvin: 5200,
+      exposure: 1.0,
+      backgroundColor: '#18181b',
+      backgroundLabel: 'dark charcoal editorial',
+      floorColor: '#141418',
+      floorRoughness: 0.82,
+      hemi: { intensity: 0.3, skyColor: '#d4d4d8', groundColor: '#09090b' },
+      key: { enabled: true, color: '#fff7ed', intensity: 1.9, azimuth: 62, elevation: 34, distance: 3.8, softness: 0.25 },
+      fill: { enabled: true, color: '#cbd5e1', intensity: 0.2, azimuth: -65, elevation: 20, distance: 4.4 },
+      rim: { enabled: true, color: '#e0f2fe', intensity: 1.25, azimuth: -155, elevation: 38, distance: 3.2 }
+    }
+  },
+  {
+    id: 'warm_lookbook',
+    name: 'Тёплый Lookbook (4300K)',
+    builtin: true,
+    config: {
+      name: 'Тёплый Lookbook (4300K)',
+      kelvin: 4300,
+      exposure: 1.12,
+      backgroundColor: '#3a332e',
+      backgroundLabel: 'warm beige studio',
+      floorColor: '#2d2622',
+      floorRoughness: 0.78,
+      hemi: { intensity: 0.6, skyColor: '#fef3c7', groundColor: '#292524' },
+      key: { enabled: true, color: '#ffedd5', intensity: 1.35, azimuth: 38, elevation: 32, distance: 4.0, softness: 0.75 },
+      fill: { enabled: true, color: '#fef9c3', intensity: 0.45, azimuth: -48, elevation: 22, distance: 4.2 },
+      rim: { enabled: true, color: '#fed7aa', intensity: 0.75, azimuth: 165, elevation: 40, distance: 3.6 }
+    }
+  },
+  {
+    id: 'cool_minimal',
+    name: 'Холодный Минимал (6500K)',
+    builtin: true,
+    config: {
+      name: 'Холодный Минимал (6500K)',
+      kelvin: 6500,
+      exposure: 1.15,
+      backgroundColor: '#1e2430',
+      backgroundLabel: 'cool slate-grey',
+      floorColor: '#181e28',
+      floorRoughness: 0.68,
+      hemi: { intensity: 0.7, skyColor: '#e0f2fe', groundColor: '#0f172a' },
+      key: { enabled: true, color: '#f0f9ff', intensity: 1.3, azimuth: -40, elevation: 44, distance: 4.0, softness: 0.65 },
+      fill: { enabled: true, color: '#dbeafe', intensity: 0.6, azimuth: 45, elevation: 28, distance: 4.1 },
+      rim: { enabled: true, color: '#bae6fd', intensity: 0.9, azimuth: 180, elevation: 46, distance: 3.4 }
+    }
+  }
+];
+
+function sanitizeHexColor(val, fallback) {
+  return typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim()) ? val.trim().toLowerCase() : fallback;
+}
+
+function clampNum(val, min, max, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+
+function sanitizeLightSource(src, defaults) {
+  const s = src && typeof src === 'object' ? src : {};
+  return {
+    enabled: s.enabled !== undefined ? Boolean(s.enabled) : defaults.enabled,
+    color: sanitizeHexColor(s.color, defaults.color),
+    intensity: clampNum(s.intensity, 0, 3.5, defaults.intensity),
+    azimuth: Math.round(clampNum(s.azimuth, -180, 180, defaults.azimuth)),
+    elevation: Math.round(clampNum(s.elevation, 5, 85, defaults.elevation)),
+    distance: Math.round(clampNum(s.distance, 1.5, 6.5, defaults.distance) * 10) / 10,
+    ...(defaults.softness !== undefined ? { softness: Math.round(clampNum(s.softness, 0, 1, defaults.softness) * 100) / 100 } : {})
+  };
+}
+
+function sanitizeLightingConfig(raw) {
+  const d = DEFAULT_LIGHTING_PRESETS[0].config;
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const validBgLabels = ['neutral light-grey', 'pure white seamless', 'dark charcoal editorial', 'warm beige studio', 'cool slate-grey'];
+  const bgLabel = validBgLabels.includes(r.backgroundLabel) ? r.backgroundLabel : d.backgroundLabel;
+  return {
+    name: String(r.name || d.name).trim().slice(0, 60) || d.name,
+    kelvin: Math.round(clampNum(r.kelvin, 2700, 7500, d.kelvin)),
+    exposure: Math.round(clampNum(r.exposure, 0.5, 2.0, d.exposure) * 100) / 100,
+    backgroundColor: sanitizeHexColor(r.backgroundColor, d.backgroundColor),
+    backgroundLabel: bgLabel,
+    floorColor: sanitizeHexColor(r.floorColor, d.floorColor),
+    floorRoughness: Math.round(clampNum(r.floorRoughness, 0.1, 1.0, d.floorRoughness) * 100) / 100,
+    hemi: {
+      intensity: clampNum(r.hemi?.intensity, 0, 2.0, d.hemi.intensity),
+      skyColor: sanitizeHexColor(r.hemi?.skyColor, d.hemi.skyColor),
+      groundColor: sanitizeHexColor(r.hemi?.groundColor, d.hemi.groundColor)
+    },
+    key: sanitizeLightSource(r.key, d.key),
+    fill: sanitizeLightSource(r.fill, d.fill),
+    rim: sanitizeLightSource(r.rim, d.rim)
+  };
+}
+
+function readLightingStore() {
+  try {
+    if (fs.existsSync(LIGHTING_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LIGHTING_FILE, 'utf8'));
+      const customPresets = Array.isArray(parsed.customPresets) ? parsed.customPresets : [];
+      const active = sanitizeLightingConfig(parsed.active);
+      return {
+        activePresetId: typeof parsed.activePresetId === 'string' ? parsed.activePresetId : 'catalog_5500k',
+        active,
+        presets: [...DEFAULT_LIGHTING_PRESETS, ...customPresets.map((p) => ({
+          id: String(p.id),
+          name: String(p.name || 'Схема студии').slice(0, 60),
+          builtin: false,
+          config: sanitizeLightingConfig(p.config)
+        }))],
+        customPresets
+      };
+    }
+  } catch (err) {
+    console.warn('[Lighting] Ошибка чтения lighting.json, использую базу:', err.message);
+  }
+  return {
+    activePresetId: 'catalog_5500k',
+    active: DEFAULT_LIGHTING_PRESETS[0].config,
+    presets: [...DEFAULT_LIGHTING_PRESETS],
+    customPresets: []
+  };
+}
+
+function writeLightingStore(store) {
+  const payload = {
+    activePresetId: store.activePresetId || 'custom',
+    active: sanitizeLightingConfig(store.active),
+    customPresets: (store.customPresets || []).map((p) => ({
+      id: String(p.id),
+      name: String(p.name || 'Схема студии').slice(0, 60),
+      config: sanitizeLightingConfig(p.config)
+    })),
+    updatedAt: new Date().toISOString()
+  };
+  fs.writeFileSync(LIGHTING_FILE, JSON.stringify(payload, null, 2), 'utf8');
+  return readLightingStore();
+}
+
+function describeLightingForPrompt(cfgInput) {
+  const cfg = sanitizeLightingConfig(cfgInput);
+  const tempMood = cfg.kelvin < 4000
+    ? 'warm golden tungsten-balanced'
+    : (cfg.kelvin < 4900
+      ? 'slightly warm daylight-balanced'
+      : (cfg.kelvin <= 6000
+        ? 'neutral crisp daylight'
+        : 'cool clean overcast-balanced'));
+
+  const parts = [`${cfg.kelvin}K ${tempMood} commercial studio lighting`];
+  if (cfg.key.enabled && cfg.key.intensity > 0.05) {
+    const side = cfg.key.azimuth > 12 ? 'camera-right' : (cfg.key.azimuth < -12 ? 'camera-left' : 'front-on');
+    const softness = cfg.key.softness >= 0.65 ? 'soft diffused' : (cfg.key.softness >= 0.35 ? 'medium-soft' : 'crisp directional');
+    parts.push(`${softness} key light at ${Math.abs(cfg.key.azimuth)} degrees ${side} (${cfg.key.elevation} deg elevation)`);
+  }
+  if (cfg.fill.enabled && cfg.fill.intensity > 0.05) {
+    const fillLevel = cfg.fill.intensity >= 0.7 ? 'bright even fill' : (cfg.fill.intensity >= 0.35 ? 'gentle fill light' : 'subtle minimal fill for deep contrast');
+    parts.push(fillLevel);
+  } else {
+    parts.push('no fill light (high-contrast shadows)');
+  }
+  if (cfg.rim.enabled && cfg.rim.intensity > 0.05) {
+    parts.push(cfg.rim.intensity >= 0.9 ? 'strong rim backlight separation' : 'subtle rim separation');
+  }
+  return {
+    backgroundLabel: cfg.backgroundLabel,
+    kelvin: cfg.kelvin,
+    lightingClause: parts.join(', ')
+  };
+}
 
 // Раздача статических файлов интерфейса и библиотеки готовых моделей
 app.use(express.static(PUBLIC_DIR));
@@ -135,6 +355,98 @@ app.get('/api/status', (req, res) => {
     hasBaseBodyGlb: fs.existsSync(baseBodyPath),
     baseBodyUrl: '/assets/base_body.glb'
   });
+});
+
+/**
+ * Схема света студии (Light Lock)
+ */
+app.get('/api/lighting', (req, res) => {
+  try {
+    const store = readLightingStore();
+    res.json({
+      ok: true,
+      activePresetId: store.activePresetId,
+      active: store.active,
+      presets: store.presets,
+      promptPreview: describeLightingForPrompt(store.active)
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.put('/api/lighting', (req, res) => {
+  try {
+    const store = readLightingStore();
+    const nextActive = sanitizeLightingConfig(req.body?.active || req.body);
+    const nextPresetId = typeof req.body?.activePresetId === 'string' ? req.body.activePresetId : 'custom';
+    const saved = writeLightingStore({
+      activePresetId: nextPresetId,
+      active: nextActive,
+      customPresets: store.customPresets
+    });
+    console.log(`[Lighting] Сохранена схема света: "${saved.active.name}" (${saved.active.kelvin}K)`);
+    res.json({
+      ok: true,
+      activePresetId: saved.activePresetId,
+      active: saved.active,
+      presets: saved.presets,
+      promptPreview: describeLightingForPrompt(saved.active)
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/lighting/presets', (req, res) => {
+  try {
+    const name = String(req.body?.name || '').trim().slice(0, 60);
+    if (!name) {
+      return res.status(400).json({ ok: false, error: 'Укажите название схемы света' });
+    }
+    const store = readLightingStore();
+    const cfg = sanitizeLightingConfig({ ...(req.body?.config || store.active), name });
+    const id = `custom_${Date.now()}`;
+    const customPresets = [...store.customPresets, { id, name, config: cfg }];
+    const saved = writeLightingStore({ activePresetId: id, active: cfg, customPresets });
+    console.log(`[Lighting] Создан пресет света: "${name}" (${id})`);
+    res.json({
+      ok: true,
+      id,
+      activePresetId: saved.activePresetId,
+      active: saved.active,
+      presets: saved.presets,
+      promptPreview: describeLightingForPrompt(saved.active)
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.delete('/api/lighting/presets/:id', (req, res) => {
+  try {
+    const id = String(req.params.id || '');
+    if (DEFAULT_LIGHTING_PRESETS.some((p) => p.id === id)) {
+      return res.status(400).json({ ok: false, error: 'Встроенные пресеты нельзя удалить' });
+    }
+    const store = readLightingStore();
+    const filtered = store.customPresets.filter((p) => p.id !== id);
+    if (filtered.length === store.customPresets.length) {
+      return res.status(404).json({ ok: false, error: 'Пресет не найден' });
+    }
+    const nextActiveId = store.activePresetId === id ? 'catalog_5500k' : store.activePresetId;
+    const nextActive = store.activePresetId === id ? DEFAULT_LIGHTING_PRESETS[0].config : store.active;
+    const saved = writeLightingStore({ activePresetId: nextActiveId, active: nextActive, customPresets: filtered });
+    res.json({
+      ok: true,
+      activePresetId: saved.activePresetId,
+      active: saved.active,
+      presets: saved.presets,
+      promptPreview: describeLightingForPrompt(saved.active)
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 /**
@@ -709,12 +1021,14 @@ function buildStudioPrompt(params) {
 
   const extra = params.customNotes ? ` Additional details: ${params.customNotes}.` : '';
 
+  const lighting = describeLightingForPrompt(readLightingStore().active);
+
   return [
     `Transform this grey 3D studio mannequin into an ultra-realistic raw commercial studio photograph of a ${genderText}, ${ageText}.`,
     `STRICTLY preserve the exact body proportions, height, limb positions, camera angle, framing, and pose from the reference mannequin.`,
     `Appearance: natural human skin texture with subtle pores and realistic micro-imperfections (no plastic or airbrushed CGI look), ${hairDesc}, ${eyeDesc}, ${emotionText}.`,
     `Clothing: ${outfitText}.`,
-    `Environment & Lighting: clean neutral light-grey seamless studio cyclorama background, soft diffused 5500K commercial studio lighting (key softbox at 45 degrees, gentle fill light, subtle rim separation), natural floor contact shadows, shot on 85mm medium format commercial camera, sharp focus, true-to-life colors.${extra}`
+    `Environment & Lighting: clean ${lighting.backgroundLabel} studio cyclorama background, ${lighting.lightingClause}, natural floor contact shadows, shot on 85mm medium format commercial camera, sharp focus, true-to-life colors.${extra}`
   ].join(' ');
 }
 
@@ -1169,9 +1483,11 @@ function buildTryOnPrompt(category, garmentDes) {
     ? garmentDes.trim()
     : `commercial studio ${cfg.label}`;
 
+  const lighting = describeLightingForPrompt(readLightingStore().active);
+
   return [
     `Virtual Try-On task: ${cfg.instruction} (${desc}).`,
-    `STRICTLY preserve the person's face, hair, skin tone, body proportions, exact pose, hands, framing, neutral grey studio background, and 5500K commercial studio lighting from the FIRST image.`,
+    `STRICTLY preserve the person's face, hair, skin tone, body proportions, exact pose, hands, framing, ${lighting.backgroundLabel} studio background, and ${lighting.lightingClause} from the FIRST image.`,
     `Transfer the exact shape, cut, materials, texture, stitching, color, logos, and details from the SECOND image naturally onto the person with realistic perspective, fit, and contact shadows.`,
     `Output a sharp, raw, photorealistic commercial fashion catalog photograph (no collage, no split view, no text).`
   ].join(' ');

@@ -1,0 +1,44 @@
+{
+  "activePresetId": "catalog_5500k",
+  "active": {
+    "name": "Каталог 5500K (База)",
+    "kelvin": 5500,
+    "exposure": 1.1,
+    "backgroundColor": "#11131a",
+    "backgroundLabel": "neutral light-grey",
+    "floorColor": "#161923",
+    "floorRoughness": 0.75,
+    "hemi": {
+      "intensity": 0.65,
+      "skyColor": "#f8fafc",
+      "groundColor": "#1e293b"
+    },
+    "key": {
+      "enabled": true,
+      "color": "#fffcf5",
+      "intensity": 1.15,
+      "azimuth": 42,
+      "elevation": 40,
+      "distance": 4.1,
+      "softness": 0.7
+    },
+    "fill": {
+      "enabled": true,
+      "color": "#e0f2fe",
+      "intensity": 0.55,
+      "azimuth": -50,
+      "elevation": 26,
+      "distance": 4
+    },
+    "rim": {
+      "enabled": true,
+      "color": "#ffffff",
+      "intensity": 0.7,
+      "azimuth": 180,
+      "elevation": 42,
+      "distance": 3.6
+    }
+  },
+  "customPresets": [],
+  "updatedAt": "2026-12-27T07:29:28.541Z"
+}

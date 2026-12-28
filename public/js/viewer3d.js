@@ -8,6 +8,7 @@ import {
   showToast,
   setLastRevivedModel
 } from './state.js';
+import { kelvinToHex, sphericalLightPosition } from './lighting-utils.js';
 
 // Глобальные ссылки на материалы и объекты Three.js
 const mannequinMaterials = {
@@ -16,6 +17,9 @@ const mannequinMaterials = {
 };
 
 let scene, camera, renderer, controls, gridHelper;
+let hemiLight, keyLight, fillLight, rimLight, floorMat, floorMesh;
+let lightGizmosGroup = null;
+const lightGizmos = {};
 let mannequinGroup, pelvisGroup, torsoLowerGroup, torsoUpperGroup, headGroup;
 let hairMesh, leftEyeMesh, rightEyeMesh;
 let leftArmGroup, rightArmGroup, leftLegGroup, rightLegGroup;
@@ -163,35 +167,62 @@ export function init3D() {
   controls.maxDistance = 6.5;
   controls.maxPolarAngle = Math.PI / 2 + 0.05;
 
-  // 3-точечный студийный свет (5500K)
-  const hemiLight = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.65);
+  // 3-точечный студийный свет (управляется через /lighting.html и config/lighting.json)
+  hemiLight = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.65);
   scene.add(hemiLight);
 
-  const keyLight = new THREE.DirectionalLight(0xfffcf5, 1.15);
+  keyLight = new THREE.DirectionalLight(0xfffcf5, 1.15);
   keyLight.position.set(2.2, 3.2, 2.5);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.width = 2048;
   keyLight.shadow.mapSize.height = 2048;
   keyLight.shadow.bias = -0.0005;
+  keyLight.shadow.radius = 4;
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xe0f2fe, 0.55);
+  fillLight = new THREE.DirectionalLight(0xe0f2fe, 0.55);
   fillLight.position.set(-2.5, 2.0, 2.0);
   scene.add(fillLight);
 
-  const rimLight = new THREE.DirectionalLight(0xffffff, 0.7);
+  rimLight = new THREE.DirectionalLight(0xffffff, 0.7);
   rimLight.position.set(0, 2.6, -2.5);
   scene.add(rimLight);
+
+  // Визуальные софтбокс-гизмо (по умолчанию скрыты; включаются на странице /lighting.html)
+  lightGizmosGroup = new THREE.Group();
+  lightGizmosGroup.visible = false;
+  const createLightGizmo = (labelColor, w, h) => {
+    const group = new THREE.Group();
+    const housingMat = new THREE.MeshBasicMaterial({ color: 0x1f2937 });
+    const faceMat = new THREE.MeshBasicMaterial({ color: labelColor, side: THREE.DoubleSide });
+    const housing = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.14), housingMat);
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(w * 0.88, h * 0.88), faceMat);
+    face.position.z = 0.075;
+    group.add(housing, face);
+
+    const lineGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0, 0, 1)
+    ]);
+    const lineMat = new THREE.LineBasicMaterial({ color: labelColor, transparent: true, opacity: 0.45 });
+    const ray = new THREE.Line(lineGeo, lineMat);
+    lightGizmosGroup.add(group, ray);
+    return { group, faceMat, ray, lineMat };
+  };
+  lightGizmos.key = createLightGizmo(0xfff4d6, 0.75, 0.95);
+  lightGizmos.fill = createLightGizmo(0xbae6fd, 0.65, 0.75);
+  lightGizmos.rim = createLightGizmo(0xe9d5ff, 0.55, 0.28);
+  scene.add(lightGizmosGroup);
 
   // Пол студийной циклорамы
   const floorGeo = new THREE.CircleGeometry(5, 64);
   floorGeo.rotateX(-Math.PI / 2);
-  const floorMat = new THREE.MeshStandardMaterial({
+  floorMat = new THREE.MeshStandardMaterial({
     color: 0x161923,
     roughness: 0.75,
     metalness: 0.05
   });
-  const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+  floorMesh = new THREE.Mesh(floorGeo, floorMat);
   floorMesh.receiveShadow = true;
   scene.add(floorMesh);
 
@@ -209,6 +240,88 @@ export function init3D() {
 
 export function setGridVisible(visible) {
   if (gridHelper) gridHelper.visible = visible;
+}
+
+export function setLightGizmosVisible(visible) {
+  if (lightGizmosGroup) lightGizmosGroup.visible = Boolean(visible);
+}
+
+/**
+ * Применение конфигурации схемы света (Light Lock) к 3D-сцене в реальном времени
+ */
+export function applyLightingConfig(cfg) {
+  if (!scene || !cfg) return;
+
+  // Цветовой оттенок глобального баланса белого (Кельвин)
+  const kelvinTint = new THREE.Color(kelvinToHex(cfg.kelvin || 5500));
+  const mixKelvin = (hex) => new THREE.Color(hex || '#ffffff').multiply(new THREE.Color('#ffffff').lerp(kelvinTint, 0.45));
+
+  if (cfg.backgroundColor) {
+    scene.background = new THREE.Color(cfg.backgroundColor);
+    scene.fog = new THREE.FogExp2(cfg.backgroundColor, 0.06);
+  }
+  if (renderer && Number.isFinite(cfg.exposure)) {
+    renderer.toneMappingExposure = cfg.exposure;
+  }
+  if (floorMat) {
+    if (cfg.floorColor) floorMat.color.set(cfg.floorColor);
+    if (Number.isFinite(cfg.floorRoughness)) floorMat.roughness = cfg.floorRoughness;
+    floorMat.needsUpdate = true;
+  }
+  if (hemiLight && cfg.hemi) {
+    hemiLight.intensity = cfg.hemi.intensity ?? 0.65;
+    hemiLight.color.set(cfg.hemi.skyColor || '#f8fafc');
+    hemiLight.groundColor.set(cfg.hemi.groundColor || '#1e293b');
+  }
+
+  const targetVec = new THREE.Vector3(0, 1.0, 0);
+  const updateLamp = (light, gizmo, src) => {
+    if (!light || !src) return;
+    const on = Boolean(src.enabled) && (src.intensity ?? 0) > 0.001;
+    light.visible = on;
+    light.intensity = on ? src.intensity : 0;
+    const finalColor = mixKelvin(src.color);
+    light.color.copy(finalColor);
+    const pos = sphericalLightPosition(src.azimuth, src.elevation, src.distance, 1.0);
+    light.position.set(pos.x, pos.y, pos.z);
+    if (light.castShadow && src.softness !== undefined) {
+      light.shadow.radius = 1 + src.softness * 7;
+    }
+
+    if (gizmo) {
+      gizmo.group.visible = on;
+      gizmo.ray.visible = on;
+      if (on) {
+        gizmo.group.position.set(pos.x, pos.y, pos.z);
+        gizmo.group.lookAt(targetVec);
+        gizmo.faceMat.color.copy(finalColor);
+        gizmo.lineMat.color.copy(finalColor);
+        const arr = gizmo.ray.geometry.attributes.position.array;
+        arr[0] = pos.x; arr[1] = pos.y; arr[2] = pos.z;
+        arr[3] = 0; arr[4] = 1.0; arr[5] = 0;
+        gizmo.ray.geometry.attributes.position.needsUpdate = true;
+      }
+    }
+  };
+
+  updateLamp(keyLight, lightGizmos.key, cfg.key);
+  updateLamp(fillLight, lightGizmos.fill, cfg.fill);
+  updateLamp(rimLight, lightGizmos.rim, cfg.rim);
+}
+
+export async function loadStudioLighting() {
+  try {
+    const res = await fetch('/api/lighting');
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data.ok && data.active) {
+      applyLightingConfig(data.active);
+      const badgeText = document.getElementById('headerLightLockText');
+      if (badgeText) badgeText.textContent = `LIGHT LOCK ${data.active.kelvin}K`;
+      return data;
+    }
+  } catch {}
+  return null;
 }
 
 // --- ФУНКЦИИ УПРАВЛЕНИЯ ЦВЕТОМ ВОЛОС И ГЛАЗ ---
@@ -788,6 +901,14 @@ export function transitionCamera(targetCam) {
     case 'shoes':
       targetPos = { x: 0, y: 0.25 * hScale, z: 1.1 };
       targetLook = { x: 0, y: 0.1 * hScale, z: 0 };
+      break;
+    case 'side':
+      targetPos = { x: 3.1, y: 1.05 * hScale, z: 0.05 };
+      targetLook = { x: 0, y: 0.92 * hScale, z: 0 };
+      break;
+    case 'top':
+      targetPos = { x: 0, y: 7.4, z: 1.2 };
+      targetLook = { x: 0, y: 0.9 * hScale, z: 0 };
       break;
   }
 

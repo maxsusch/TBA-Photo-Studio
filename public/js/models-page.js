@@ -23,6 +23,7 @@ import {
   applyPose,
   transitionCamera,
   loadRealGlbModel,
+  loadStudioLighting,
   reviveModelWithFal,
   animate
 } from './viewer3d.js';
@@ -631,6 +632,7 @@ function startModelsPage() {
   initModelsUI();
   renderSavedPresets();
   checkLocalServer();
+  loadStudioLighting();
   refreshLibraryCountBadge();
   animate();
 }

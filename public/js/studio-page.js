@@ -59,6 +59,13 @@ async function startStudioPage() {
   initGalleryUI({ onSwitchTab: switchStudioTab });
   initTryonUI({ onSwitchTab: switchStudioTab });
   checkStudioServer();
+  fetch('/api/lighting')
+    .then((r) => r.json())
+    .then((d) => {
+      const badge = document.getElementById('headerLightLockText');
+      if (d.ok && d.active && badge) badge.textContent = `LIGHT LOCK ${d.active.kelvin}K`;
+    })
+    .catch(() => {});
 
   const params = new URLSearchParams(window.location.search);
   const requestedTab = params.get('tab');

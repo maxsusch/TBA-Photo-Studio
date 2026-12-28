@@ -84,11 +84,11 @@
         <input type="file" id="glbFileInput" accept=".glb,.gltf" class="hidden" />
       </label>
 
-      <!-- Light Lock status badge -->
-      <div class="hidden xl:flex items-center gap-2 px-3 py-1.5 rounded-full bg-studio-800 border border-emerald-500/30 text-emerald-400">
+      <!-- Light Lock link -->
+      <a href="/lighting.html" title="Настроить схему света студии" class="hidden xl:flex items-center gap-2 px-3 py-1.5 rounded-full bg-studio-800 border border-emerald-500/30 hover:border-amber-400/60 text-emerald-400 hover:text-amber-300 transition">
         <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-        <span class="font-semibold text-[11px] tracking-wider">LIGHT LOCK 5500K</span>
-      </div>
+        <span id="headerLightLockText" class="font-semibold text-[11px] tracking-wider">LIGHT LOCK 5500K</span>
+      </a>
 
       <!-- Studio Grid Toggle -->
       <button id="toggleGridBtn" title="Переключить сетку студии" class="px-2.5 py-1.5 rounded-lg bg-studio-800 border border-studio-700 text-slate-300 hover:text-white hover:bg-studio-750 transition flex items-center gap-1.5">

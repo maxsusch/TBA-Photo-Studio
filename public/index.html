@@ -67,7 +67,7 @@
     <div class="pointer-events-none absolute -top-24 left-1/4 w-96 h-96 bg-indigo-600/10 rounded-full blur-3xl"></div>
     <div class="pointer-events-none absolute -bottom-24 right-1/4 w-96 h-96 bg-cyan-500/10 rounded-full blur-3xl"></div>
 
-    <div class="max-w-4xl w-full relative z-10 space-y-10">
+    <div class="max-w-6xl w-full relative z-10 space-y-10">
       <div class="text-center space-y-3">
         <span class="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-widest text-cyan-400 bg-cyan-500/10 border border-cyan-500/25 px-3 py-1 rounded-full">
           Студийный хаб
@@ -76,12 +76,12 @@
           Выберите рабочий раздел
         </h1>
         <p class="text-sm text-slate-400 max-w-xl mx-auto">
-          Создание параметрических 3D-манекенов вынесено на отдельную страницу, чтобы не перегружать основное пространство примерки.
+          3D-модели, виртуальная примерка и студийный свет вынесены в отдельные пространства для удобной работы.
         </p>
       </div>
 
-      <!-- 2 Main Cards -->
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+      <!-- 3 Main Cards -->
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
 
         <!-- CARD 1: 3D Models Library & Studio -->
         <a href="/models.html" class="group relative rounded-2xl bg-studio-850/90 border border-studio-700/80 hover:border-cyan-400/70 p-7 flex flex-col gap-5 shadow-2xl shadow-black/40 transition-all duration-200 hover:-translate-y-1">
@@ -143,6 +143,34 @@
           </div>
         </a>
 
+        <!-- CARD 3: Studio Lighting Rig (Light Lock) -->
+        <a href="/lighting.html" class="group relative rounded-2xl bg-studio-850/90 border border-studio-700/80 hover:border-amber-400/80 p-7 flex flex-col gap-5 shadow-2xl shadow-black/40 transition-all duration-200 hover:-translate-y-1">
+          <div class="flex items-start justify-between gap-3">
+            <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-amber-500/25 to-orange-500/20 border border-amber-500/40 flex items-center justify-center text-amber-300 group-hover:scale-105 transition text-2xl">
+              ☀
+            </div>
+            <span id="hubLightBadge" class="text-[10px] font-mono px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300">
+              5500K
+            </span>
+          </div>
+
+          <div class="space-y-2">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-400">03 · Свет студии</div>
+            <h2 class="text-xl font-bold text-white group-hover:text-amber-200 transition">Схема света</h2>
+            <p class="text-xs text-slate-400 leading-relaxed">
+              Единая настройка Key / Fill / Rim, температуры (K), фона и теней. Применяется сразу в 3D-манекене и AI-промптах.
+            </p>
+          </div>
+
+          <div class="mt-auto pt-4 border-t border-studio-700/60 flex items-center justify-between text-xs">
+            <span id="hubLightName" class="text-slate-500 font-mono truncate pr-2">Каталог 5500K (База)</span>
+            <span class="text-amber-300 font-semibold flex items-center gap-1 group-hover:translate-x-1 transition shrink-0">
+              Настроить
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+            </span>
+          </div>
+        </a>
+
       </div>
     </div>
   </main>
@@ -194,6 +222,17 @@
         const models = items.length - tryons;
         document.getElementById('hubLibraryBadge').textContent = `library/ · ${items.length}`;
         document.getElementById('hubLibrarySplit').textContent = `${models} моделей · ${tryons} примерок`;
+      })
+      .catch(() => {});
+
+    // Активная схема света
+    fetch('/api/lighting')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.ok && data.active) {
+          document.getElementById('hubLightBadge').textContent = `${data.active.kelvin}K`;
+          document.getElementById('hubLightName').textContent = data.active.name || 'Пользовательская';
+        }
       })
       .catch(() => {});
   </script>
