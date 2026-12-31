@@ -1033,17 +1033,192 @@ function buildStudioPrompt(params) {
 }
 
 /**
- * Главный эндпоинт: оживление 3D-кадра через выбранного провайдера (HF / Fal.ai / Gemini)
+ * Ошибка конкретного провайдера с HTTP-статусом и флагом retryable для failover-роутера
+ */
+function createProviderError(message, status = 500, retryable = true) {
+  const err = new Error(message);
+  err.status = status;
+  err.retryable = retryable;
+  return err;
+}
+
+const RETRYABLE_IMAGE_STATUSES = new Set([404, 408, 409, 425, 429, 500, 502, 503, 504]);
+
+function isRetryableImageError(err) {
+  if (!err) return true;
+  if (err.retryable === false) return false;
+  if (Number.isFinite(err.status)) return RETRYABLE_IMAGE_STATUSES.has(err.status);
+  // Сетевые ошибки и таймауты всегда считаем подходящими для failover
+  return true;
+}
+
+function buildProviderChain(requested, { allowed = ['hf', 'gemini', 'fal'], defaultOrder = ['hf', 'gemini', 'fal'] } = {}) {
+  const allowedSet = new Set(allowed);
+  const req = typeof requested === 'string' ? requested.trim().toLowerCase() : 'auto';
+  if (req && req !== 'auto' && allowedSet.has(req)) {
+    return [req, ...defaultOrder.filter((p) => p !== req && allowedSet.has(p))];
+  }
+  return defaultOrder.filter((p) => allowedSet.has(p));
+}
+
+function getProviderKeyPresence(providerId) {
+  if (providerId === 'hf') return Boolean(process.env.HF_TOKEN && process.env.HF_TOKEN.trim().length > 5);
+  if (providerId === 'fal') return Boolean(process.env.FAL_KEY && process.env.FAL_KEY.trim().length > 5);
+  if (providerId === 'gemini') return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 5);
+  return false;
+}
+
+/**
+ * Универсальный облачный failover-роутер для Image/VTON генерации.
+ * Перебирает цепочку провайдеров при отсутствии ключа, HTTP 429/500/503/404, таймауте или падении очереди.
+ * Все запросы внутри раннеров строго идут через httpsRequest() (HTTP/1.1 + ipv4first).
+ */
+async function runImageFailover({ label, chain, runners, allowFallback = true }) {
+  const fallbackTrace = [];
+  let lastErr = null;
+
+  for (let i = 0; i < chain.length; i++) {
+    const providerId = chain[i];
+    const runner = runners[providerId];
+    if (!runner) continue;
+
+    if (!getProviderKeyPresence(providerId)) {
+      const reason = `нет ключа для ${providerId.toUpperCase()} в .env`;
+      fallbackTrace.push({ provider: providerId, status: 0, skipped: true, error: reason });
+      console.warn(`[${label} Failover] Пропуск ${providerId}: ${reason}`);
+      continue;
+    }
+
+    try {
+      const result = await runner();
+      return {
+        ...result,
+        usedProvider: providerId,
+        fallbackTrace
+      };
+    } catch (err) {
+      lastErr = err;
+      const shortMsg = String(err.message || 'Unknown error').slice(0, 260);
+      const status = Number.isFinite(err.status) ? err.status : 500;
+      fallbackTrace.push({ provider: providerId, status, skipped: false, error: shortMsg });
+      console.warn(`[${label} Failover] ${providerId} ошибка (${status}): ${shortMsg}`);
+
+      if (!allowFallback || !isRetryableImageError(err)) {
+        break;
+      }
+      if (i < chain.length - 1) {
+        console.log(`[${label} Failover] Переключаюсь на резервный провайдер...`);
+      }
+    }
+  }
+
+  const summary = fallbackTrace
+    .map((t) => `${t.provider}${t.skipped ? ' (skip)' : ` (${t.status})`}: ${t.error}`)
+    .join(' | ');
+  const finalErr = new Error(summary || lastErr?.message || 'Ни один провайдер генерации не ответил.');
+  finalErr.status = lastErr?.status && !fallbackTrace.some((t) => !t.skipped) ? lastErr.status : 502;
+  finalErr.fallbackTrace = fallbackTrace;
+  throw finalErr;
+}
+
+/**
+ * Повтор вызова Gemini Image по моделям с поддержкой retry на 404 / 429 / 500 / 503 и таймаутах
+ */
+async function callGeminiImageWithRetry({ label, parts, aspectRatio = '3:4', timeoutMs = 90000 }) {
+  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!geminiKey) {
+    throw createProviderError('Не найден ключ GEMINI_API_KEY в файле .env.', 400, true);
+  }
+
+  const envImageModel = process.env.GEMINI_IMAGE_MODEL ? process.env.GEMINI_IMAGE_MODEL.trim() : '';
+  const modelsToTry = [...new Set([envImageModel, 'gemini-3.1-flash-image', 'gemini-2.5-flash-image'].filter(Boolean))];
+  let lastError = 'Ошибка ответа Gemini Image API';
+  let lastStatus = 500;
+
+  for (const modelName of modelsToTry) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+    const payloadStr = JSON.stringify({
+      contents: [{ role: 'user', parts }],
+      generationConfig: {
+        responseModalities: ['IMAGE', 'TEXT'],
+        imageConfig: { aspectRatio }
+      }
+    });
+
+    let apiResponse;
+    try {
+      apiResponse = await httpsRequest(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payloadStr)
+        },
+        body: payloadStr,
+        timeoutMs
+      });
+    } catch (netErr) {
+      lastError = netErr.message;
+      lastStatus = 504;
+      console.warn(`[${label}] Модель ${modelName} сетевая ошибка/таймаут: ${lastError}`);
+      continue;
+    }
+
+    let parsed = {};
+    try {
+      parsed = JSON.parse(apiResponse.buffer.toString('utf8'));
+    } catch {
+      parsed = { error: { message: apiResponse.buffer.toString('utf8').slice(0, 300) } };
+    }
+
+    if (apiResponse.ok) {
+      const replyParts = parsed?.candidates?.[0]?.content?.parts || [];
+      const imgPart = replyParts.find((p) => p.inlineData && p.inlineData.data);
+      if (imgPart) {
+        const outMime = imgPart.inlineData.mimeType || 'image/png';
+        return {
+          imgBuffer: Buffer.from(imgPart.inlineData.data, 'base64'),
+          ext: outMime.includes('jpeg') || outMime.includes('jpg') ? 'jpg' : 'png',
+          usedModel: modelName
+        };
+      }
+      const textReply = replyParts.map((p) => p.text).filter(Boolean).join(' ');
+      lastError = textReply || 'Gemini не вернул изображение.';
+      lastStatus = 502;
+      console.warn(`[${label}] Модель ${modelName} без картинки: ${lastError}`);
+      continue;
+    }
+
+    lastStatus = apiResponse.status;
+    lastError = parsed?.error?.message || `HTTP ${apiResponse.status}`;
+    console.warn(`[${label}] Модель ${modelName} ошибка (${apiResponse.status}): ${lastError}`);
+    if (!RETRYABLE_IMAGE_STATUSES.has(apiResponse.status)) {
+      throw createProviderError(lastError, apiResponse.status, false);
+    }
+  }
+
+  throw createProviderError(lastError, lastStatus, true);
+}
+
+/**
+ * Главный эндпоинт: оживление 3D-кадра через failover-роутер (HF / Gemini / Fal.ai)
  */
 app.post('/api/revive', async (req, res) => {
   try {
-    const { imageDataUrl, params = {}, provider = 'hf' } = req.body;
+    const { imageDataUrl, params = {}, provider = 'auto' } = req.body;
     if (!imageDataUrl || !imageDataUrl.startsWith('data:image/')) {
       return res.status(400).json({ ok: false, error: 'Не передан скриншот 3D-сцены.' });
     }
 
+    const imgMatch = imageDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!imgMatch) {
+      return res.status(400).json({ ok: false, error: 'Некорректный формат изображения (base64).' });
+    }
+    const inputMimeType = imgMatch[1];
+    const inputBase64 = imgMatch[2];
+    const imgInputBuf = Buffer.from(inputBase64, 'base64');
+
     const prompt = buildStudioPrompt(params);
-    // Если в доп. деталях осталась кириллица — мягко переводим её на английский через бесплатный AI-помощник
+    // Если в доп. деталях осталась кириллица — мягко переводим её на английский через AI-помощник
     let finalPrompt = prompt;
     if (params.customNotes && /[а-яА-ЯёЁ]/.test(params.customNotes)) {
       try {
@@ -1059,326 +1234,237 @@ app.post('/api/revive', async (req, res) => {
         console.warn('[Prompt Auto-Translate skipped]:', trErr.message);
       }
     }
-    let imgBuffer = null;
-    let ext = 'jpg';
-    let usedModel = provider;
 
-    // ---------------------------------------------------------
-    // ВАРИАНТ 1: Бесплатный Hugging Face Space (ZeroGPU FLUX.1-Kontext-Dev — без привязки карты!)
-    // ---------------------------------------------------------
-    if (provider === 'hf') {
-      const hfToken = process.env.HF_TOKEN;
-      if (!hfToken) {
-        return res.status(400).json({
-          ok: false,
-          error: 'Не найден ключ HF_TOKEN в файле .env. Получи бесплатный токен на huggingface.co/settings/tokens и перезапусти сервер.'
-        });
-      }
+    const chain = buildProviderChain(provider, {
+      allowed: ['hf', 'gemini', 'fal'],
+      defaultOrder: ['hf', 'gemini', 'fal']
+    });
+    console.log(`\n[Revive Router] Цепочка (запрошен="${provider}"): ${chain.join(' → ')}`);
 
-      const spaceBase = 'https://black-forest-labs-flux-1-kontext-dev.hf.space';
-      const token = hfToken.trim();
-      const authHeader = {
-        'Authorization': `Bearer ${token}`,
-        'X-HF-Authorization': `Bearer ${token}`
-      };
-      usedModel = 'HF Space (ZeroGPU FLUX.1-Kontext-Dev)';
-      console.log('\n[HF Space ZeroGPU] Загрузка 3D-кадра в FLUX.1-Kontext-Dev...');
-      console.log('[Prompt]:', finalPrompt);
+    const result = await runImageFailover({
+      label: 'Revive',
+      chain,
+      runners: {
+        // 1. Hugging Face Space ZeroGPU (FLUX.1-Kontext-Dev)
+        hf: async () => {
+          const spaceBase = 'https://black-forest-labs-flux-1-kontext-dev.hf.space';
+          const token = process.env.HF_TOKEN.trim();
+          const authHeader = {
+            'Authorization': `Bearer ${token}`,
+            'X-HF-Authorization': `Bearer ${token}`
+          };
+          console.log('[HF Space ZeroGPU] Загрузка 3D-кадра в FLUX.1-Kontext-Dev...');
+          console.log('[Prompt]:', finalPrompt);
 
-      // 0. Узнаём актуальный fn_index для функции infer из /config
-      let fnIndex = 0;
-      const cfgRes = await httpsRequest(`${spaceBase}/config`, { method: 'GET', headers: authHeader });
-      if (cfgRes.ok) {
-        try {
-          const cfg = JSON.parse(cfgRes.buffer.toString('utf8'));
-          const dep = (cfg.dependencies || []).find((d) => d.api_name === 'infer');
-          if (dep && typeof dep.id === 'number') fnIndex = dep.id;
-        } catch {}
-      }
-
-      // 1. Декодируем base64 скриншот в бинарный буфер и собираем multipart/form-data
-      const match = imageDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-      if (!match) {
-        return res.status(400).json({ ok: false, error: 'Некорректный формат изображения (base64).' });
-      }
-      const imgInputBuf = Buffer.from(match[2], 'base64');
-      const boundary = '----StudioFormBoundary' + Date.now().toString(16);
-      const multipartBody = Buffer.concat([
-        Buffer.from(
-          `--${boundary}\r\n` +
-          `Content-Disposition: form-data; name="files"; filename="render.jpg"\r\n` +
-          `Content-Type: image/jpeg\r\n\r\n`
-        ),
-        imgInputBuf,
-        Buffer.from(`\r\n--${boundary}--\r\n`)
-      ]);
-
-      const uploadRes = await httpsRequest(`${spaceBase}/gradio_api/upload`, {
-        method: 'POST',
-        headers: {
-          ...authHeader,
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-          'Content-Length': multipartBody.length
-        },
-        body: multipartBody
-      });
-
-      if (!uploadRes.ok) {
-        const errText = uploadRes.buffer.toString('utf8').slice(0, 300);
-        return res.status(uploadRes.status).json({ ok: false, error: `HF Space upload (${uploadRes.status}): ${errText}` });
-      }
-
-      const uploadedPaths = JSON.parse(uploadRes.buffer.toString('utf8'));
-      const uploadedPath = uploadedPaths?.[0];
-      if (!uploadedPath) {
-        return res.status(500).json({ ok: false, error: 'HF Space не вернул путь загруженного кадра.' });
-      }
-
-      // 2. Встаём в штатную очередь Gradio (/gradio_api/queue/join)
-      const sessionHash = 'studio_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
-      const joinPayload = JSON.stringify({
-        data: [
-          { path: uploadedPath, meta: { _type: 'gradio.FileData' }, orig_name: 'render.jpg' },
-          finalPrompt,
-          0,
-          true,
-          2.5,
-          20
-        ],
-        fn_index: fnIndex,
-        session_hash: sessionHash
-      });
-
-      const joinRes = await httpsRequest(`${spaceBase}/gradio_api/queue/join`, {
-        method: 'POST',
-        headers: {
-          ...authHeader,
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(joinPayload)
-        },
-        body: joinPayload
-      });
-
-      if (!joinRes.ok) {
-        const errText = joinRes.buffer.toString('utf8').slice(0, 300);
-        return res.status(joinRes.status).json({ ok: false, error: `HF Space queue/join (${joinRes.status}): ${errText}` });
-      }
-
-      console.log(`[HF Space ZeroGPU] В очереди (fn_index=${fnIndex}, session=${sessionHash}), ждём рендер...`);
-
-      // 3. Читаем SSE-поток результата (/gradio_api/queue/data)
-      const streamRes = await httpsRequest(`${spaceBase}/gradio_api/queue/data?session_hash=${encodeURIComponent(sessionHash)}`, {
-        method: 'GET',
-        headers: authHeader,
-        timeoutMs: 180000
-      });
-
-      const sseText = streamRes.buffer.toString('utf8');
-      let completedEvent = null;
-
-      for (const line of sseText.split(/\r?\n/)) {
-        if (!line.startsWith('data:')) continue;
-        try {
-          const msgObj = JSON.parse(line.slice(5).trim());
-          if (msgObj.msg === 'process_completed') {
-            completedEvent = msgObj;
+          let fnIndex = 0;
+          const cfgRes = await httpsRequest(`${spaceBase}/config`, { method: 'GET', headers: authHeader, timeoutMs: 20000 });
+          if (cfgRes.ok) {
+            try {
+              const cfg = JSON.parse(cfgRes.buffer.toString('utf8'));
+              const dep = (cfg.dependencies || []).find((d) => d.api_name === 'infer');
+              if (dep && typeof dep.id === 'number') fnIndex = dep.id;
+            } catch {}
           }
-        } catch {}
-      }
 
-      if (!completedEvent) {
-        console.error('[HF Space Raw SSE]:', sseText.slice(0, 600));
-        return res.status(500).json({ ok: false, error: `HF Space не завершил задачу: ${sseText.slice(0, 250)}` });
-      }
+          const boundary = '----StudioFormBoundary' + Date.now().toString(16);
+          const multipartBody = Buffer.concat([
+            Buffer.from(
+              `--${boundary}\r\n` +
+              `Content-Disposition: form-data; name="files"; filename="render.jpg"\r\n` +
+              `Content-Type: image/jpeg\r\n\r\n`
+            ),
+            imgInputBuf,
+            Buffer.from(`\r\n--${boundary}--\r\n`)
+          ]);
 
-      if (!completedEvent.success) {
-        const errDetail = completedEvent?.output?.error || completedEvent?.title || JSON.stringify(completedEvent.output || completedEvent);
-        console.error('[HF Space Error]:', errDetail);
-        return res.status(500).json({ ok: false, error: `HF Space ZeroGPU: ${errDetail}` });
-      }
-
-      const outObj = completedEvent?.output?.data?.[0];
-      const outUrl = outObj?.url || (outObj?.path ? `${spaceBase}/gradio_api/file=${outObj.path}` : null);
-      if (!outUrl) {
-        return res.status(500).json({ ok: false, error: 'Не удалось извлечь ссылку на готовое фото из ответа HF Space.' });
-      }
-
-      const dl = await httpsRequest(outUrl, { method: 'GET', headers: authHeader });
-      if (!dl.ok) throw new Error(`Не удалось скачать фото с HF Space (${dl.status})`);
-      imgBuffer = dl.buffer;
-      ext = outUrl.toLowerCase().includes('.png') ? 'png' : 'jpg';
-    }
-
-    // ---------------------------------------------------------
-    // ВАРИАНТ 2: Fal.ai (FLUX.1 Kontext [pro])
-    // ---------------------------------------------------------
-    else if (provider === 'fal') {
-      const falKey = process.env.FAL_KEY;
-      if (!falKey) {
-        return res.status(400).json({
-          ok: false,
-          error: 'Не найден ключ FAL_KEY в файле .env.'
-        });
-      }
-
-      usedModel = 'Fal.ai / FLUX.1 Kontext [pro]';
-      console.log('\n[Fal.ai] Отправка 3D-кадра в FLUX.1 Kontext [pro]...');
-      console.log('[Prompt]:', finalPrompt);
-
-      const payloadStr = JSON.stringify({
-        prompt: finalPrompt,
-        image_url: imageDataUrl,
-        aspect_ratio: '3:4',
-        output_format: 'jpeg'
-      });
-
-      const falRes = await httpsRequest('https://fal.run/fal-ai/flux-pro/kontext', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Key ${falKey.trim()}`,
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payloadStr)
-        },
-        body: payloadStr
-      });
-
-      let parsed = {};
-      try {
-        parsed = JSON.parse(falRes.buffer.toString('utf8'));
-      } catch {
-        parsed = { detail: falRes.buffer.toString('utf8').slice(0, 300) };
-      }
-
-      if (!falRes.ok) {
-        const errMsg = parsed?.detail || parsed?.error || `HTTP ${falRes.status}`;
-        console.error('[Fal.ai Error]:', errMsg);
-        return res.status(falRes.status).json({ ok: false, error: `Fal.ai: ${typeof errMsg === 'string' ? errMsg : JSON.stringify(errMsg)}` });
-      }
-
-      const imageUrl = parsed?.images?.[0]?.url;
-      if (!imageUrl) {
-        return res.status(500).json({ ok: false, error: 'Fal.ai не вернул ссылку на изображение.' });
-      }
-
-      const dl = await httpsRequest(imageUrl, { method: 'GET' });
-      if (!dl.ok) throw new Error(`Не удалось скачать фото с Fal.ai (${dl.status})`);
-      imgBuffer = dl.buffer;
-    }
-
-    // ---------------------------------------------------------
-    // ВАРИАНТ 3: Google Gemini Image API (Nano Banana 2)
-    // ---------------------------------------------------------
-    else {
-      const geminiKey = process.env.GEMINI_API_KEY;
-      if (!geminiKey) {
-        return res.status(400).json({
-          ok: false,
-          error: 'Не найден ключ GEMINI_API_KEY в файле .env. Добавь его и перезапусти сервер.'
-        });
-      }
-
-      const match = imageDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-      if (!match) {
-        return res.status(400).json({ ok: false, error: 'Некорректный формат изображения (base64).' });
-      }
-      const mimeType = match[1];
-      const base64Data = match[2];
-
-      console.log('\n[Gemini Image] Отправка 3D-кадра на оживление...');
-      console.log('[Prompt]:', finalPrompt);
-
-      const modelsToTry = ['gemini-3.1-flash-image', 'gemini-2.5-flash-image'];
-      let geminiData = null;
-      let lastError = 'Ошибка ответа Gemini API';
-
-      for (const modelName of modelsToTry) {
-        usedModel = modelName;
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(geminiKey.trim())}`;
-
-        const payloadStr = JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { text: finalPrompt },
-                { inlineData: { mimeType, data: base64Data } }
-              ]
-            }
-          ],
-          generationConfig: {
-            responseModalities: ['IMAGE', 'TEXT'],
-            imageConfig: { aspectRatio: '3:4' }
+          const uploadRes = await httpsRequest(`${spaceBase}/gradio_api/upload`, {
+            method: 'POST',
+            headers: {
+              ...authHeader,
+              'Content-Type': `multipart/form-data; boundary=${boundary}`,
+              'Content-Length': multipartBody.length
+            },
+            body: multipartBody,
+            timeoutMs: 45000
+          });
+          if (!uploadRes.ok) {
+            const errText = uploadRes.buffer.toString('utf8').slice(0, 260);
+            throw createProviderError(`HF Space upload (${uploadRes.status}): ${errText}`, uploadRes.status, true);
           }
-        });
 
-        const apiResponse = await httpsRequest(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payloadStr)
-          },
-          body: payloadStr
-        });
+          const uploadedPaths = JSON.parse(uploadRes.buffer.toString('utf8'));
+          const uploadedPath = uploadedPaths?.[0];
+          if (!uploadedPath) {
+            throw createProviderError('HF Space не вернул путь загруженного кадра.', 502, true);
+          }
 
-        let parsed = {};
-        try {
-          parsed = JSON.parse(apiResponse.buffer.toString('utf8'));
-        } catch {
-          parsed = { error: { message: apiResponse.buffer.toString('utf8').slice(0, 300) } };
-        }
+          const sessionHash = 'studio_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+          const joinPayload = JSON.stringify({
+            data: [
+              { path: uploadedPath, meta: { _type: 'gradio.FileData' }, orig_name: 'render.jpg' },
+              finalPrompt,
+              0,
+              true,
+              2.5,
+              20
+            ],
+            fn_index: fnIndex,
+            session_hash: sessionHash
+          });
 
-        if (apiResponse.ok) {
-          geminiData = parsed;
-          break;
-        }
+          const joinRes = await httpsRequest(`${spaceBase}/gradio_api/queue/join`, {
+            method: 'POST',
+            headers: {
+              ...authHeader,
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(joinPayload)
+            },
+            body: joinPayload,
+            timeoutMs: 30000
+          });
+          if (!joinRes.ok) {
+            const errText = joinRes.buffer.toString('utf8').slice(0, 260);
+            throw createProviderError(`HF Space queue/join (${joinRes.status}): ${errText}`, joinRes.status, true);
+          }
 
-        lastError = parsed?.error?.message || `HTTP ${apiResponse.status}`;
-        console.warn(`[Gemini Image] Модель ${modelName} вернула ошибку: ${lastError}`);
-        if (apiResponse.status !== 404) {
-          return res.status(apiResponse.status).json({ ok: false, error: lastError });
+          console.log(`[HF Space ZeroGPU] В очереди (fn_index=${fnIndex}, session=${sessionHash}), ждём рендер...`);
+
+          const streamRes = await httpsRequest(`${spaceBase}/gradio_api/queue/data?session_hash=${encodeURIComponent(sessionHash)}`, {
+            method: 'GET',
+            headers: authHeader,
+            timeoutMs: 120000
+          });
+
+          const sseText = streamRes.buffer.toString('utf8');
+          let completedEvent = null;
+          for (const line of sseText.split(/\r?\n/)) {
+            if (!line.startsWith('data:')) continue;
+            try {
+              const msgObj = JSON.parse(line.slice(5).trim());
+              if (msgObj.msg === 'process_completed') completedEvent = msgObj;
+            } catch {}
+          }
+
+          if (!completedEvent) {
+            console.error('[HF Space Raw SSE]:', sseText.slice(0, 400));
+            throw createProviderError(`HF Space не завершил задачу: ${sseText.slice(0, 200)}`, 504, true);
+          }
+          if (!completedEvent.success) {
+            const errDetail = completedEvent?.output?.error || completedEvent?.title || JSON.stringify(completedEvent.output || completedEvent);
+            throw createProviderError(`HF Space ZeroGPU: ${errDetail}`, 502, true);
+          }
+
+          const outObj = completedEvent?.output?.data?.[0];
+          const outUrl = outObj?.url || (outObj?.path ? `${spaceBase}/gradio_api/file=${outObj.path}` : null);
+          if (!outUrl) {
+            throw createProviderError('Не удалось извлечь ссылку на готовое фото из ответа HF Space.', 502, true);
+          }
+
+          const dl = await httpsRequest(outUrl, { method: 'GET', headers: authHeader, timeoutMs: 45000 });
+          if (!dl.ok) throw createProviderError(`Не удалось скачать фото с HF Space (${dl.status})`, dl.status, true);
+
+          return {
+            imgBuffer: dl.buffer,
+            ext: outUrl.toLowerCase().includes('.png') ? 'png' : 'jpg',
+            usedModel: 'HF Space (ZeroGPU FLUX.1-Kontext-Dev)'
+          };
+        },
+
+        // 2. Fal.ai (FLUX.1 Kontext [pro])
+        fal: async () => {
+          const falKey = process.env.FAL_KEY.trim();
+          console.log('[Fal.ai] Отправка 3D-кадра в FLUX.1 Kontext [pro]...');
+          console.log('[Prompt]:', finalPrompt);
+
+          const payloadStr = JSON.stringify({
+            prompt: finalPrompt,
+            image_url: imageDataUrl,
+            aspect_ratio: '3:4',
+            output_format: 'jpeg'
+          });
+
+          const falRes = await httpsRequest('https://fal.run/fal-ai/flux-pro/kontext', {
+            method: 'POST',
+            headers: {
+              'Authorization': `Key ${falKey}`,
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payloadStr)
+            },
+            body: payloadStr,
+            timeoutMs: 90000
+          });
+
+          let parsed = {};
+          try {
+            parsed = JSON.parse(falRes.buffer.toString('utf8'));
+          } catch {
+            parsed = { detail: falRes.buffer.toString('utf8').slice(0, 300) };
+          }
+
+          if (!falRes.ok) {
+            const errMsg = parsed?.detail || parsed?.error || `HTTP ${falRes.status}`;
+            throw createProviderError(`Fal.ai: ${typeof errMsg === 'string' ? errMsg : JSON.stringify(errMsg)}`, falRes.status, true);
+          }
+
+          const imageUrl = parsed?.images?.[0]?.url;
+          if (!imageUrl) {
+            throw createProviderError('Fal.ai не вернул ссылку на изображение.', 502, true);
+          }
+
+          const dl = await httpsRequest(imageUrl, { method: 'GET', timeoutMs: 45000 });
+          if (!dl.ok) throw createProviderError(`Не удалось скачать фото с Fal.ai (${dl.status})`, dl.status, true);
+
+          return {
+            imgBuffer: dl.buffer,
+            ext: imageUrl.toLowerCase().includes('.png') ? 'png' : 'jpg',
+            usedModel: 'Fal.ai / FLUX.1 Kontext [pro]'
+          };
+        },
+
+        // 3. Google Gemini Image API (Nano Banana 2)
+        gemini: async () => {
+          console.log('[Gemini Image] Отправка 3D-кадра на оживление...');
+          console.log('[Prompt]:', finalPrompt);
+          return callGeminiImageWithRetry({
+            label: 'Gemini Image',
+            parts: [
+              { text: finalPrompt },
+              { inlineData: { mimeType: inputMimeType, data: inputBase64 } }
+            ],
+            aspectRatio: '3:4',
+            timeoutMs: 90000
+          });
         }
       }
-
-      if (!geminiData) {
-        return res.status(500).json({ ok: false, error: lastError });
-      }
-
-      const parts = geminiData?.candidates?.[0]?.content?.parts || [];
-      const imgPart = parts.find((p) => p.inlineData && p.inlineData.data);
-      if (!imgPart) {
-        const textReply = parts.map((p) => p.text).filter(Boolean).join(' ');
-        return res.status(500).json({
-          ok: false,
-          error: textReply || 'Gemini не вернул изображение.'
-        });
-      }
-
-      const outMime = imgPart.inlineData.mimeType || 'image/png';
-      ext = outMime.includes('jpeg') || outMime.includes('jpg') ? 'jpg' : 'png';
-      imgBuffer = Buffer.from(imgPart.inlineData.data, 'base64');
-    }
+    });
 
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const filename = `model_${params.gender || 'female'}_${params.height || 174}cm_${timestamp}.${ext}`;
+    const filename = `model_${params.gender || 'female'}_${params.height || 174}cm_${timestamp}.${result.ext}`;
     const savePath = path.join(LIBRARY_DIR, filename);
 
-    fs.writeFileSync(savePath, imgBuffer);
-    console.log(`[Library] Сохранено (${usedModel}): ${savePath}`);
+    fs.writeFileSync(savePath, result.imgBuffer);
+    console.log(`[Library] Сохранено (${result.usedModel}): ${savePath}`);
 
     res.json({
       ok: true,
       localUrl: `/library/${filename}`,
       filename,
-      model: usedModel,
+      model: result.usedModel,
+      usedProvider: result.usedProvider,
+      fallbackTrace: result.fallbackTrace,
       prompt: finalPrompt
     });
   } catch (err) {
     const causeCode = err?.cause?.code || '';
     const causeMsg = err?.cause?.message || '';
     const detail = [err.message, causeCode, causeMsg].filter(Boolean).join(' | ');
-    console.error('[Server Error]:', detail);
+    console.error('[Revive Server Error]:', detail);
     if (err.cause) console.error('[Cause]:', err.cause);
-    res.status(500).json({ ok: false, error: detail });
+    res.status(err.status && err.status >= 400 && err.status < 600 ? err.status : 500).json({
+      ok: false,
+      error: detail,
+      fallbackTrace: err.fallbackTrace || []
+    });
   }
 });
 
@@ -1494,7 +1580,7 @@ function buildTryOnPrompt(category, garmentDes) {
 }
 
 /**
- * Шаг 3: Эндпоинт виртуальной примерки (Virtual Try-On: HF IDM-VTON / Fal FASHN / Gemini)
+ * Шаг 3: Эндпоинт виртуальной примерки через failover-роутер (HF IDM-VTON / Gemini Image / Fal FASHN)
  */
 app.post('/api/tryon', async (req, res) => {
   try {
@@ -1503,7 +1589,7 @@ app.post('/api/tryon', async (req, res) => {
       garmentImage,
       category = 'upper_body',
       garmentDescription = '',
-      provider = 'hf'
+      provider = 'auto'
     } = req.body;
 
     const modelImg = resolveImageInput(modelImage);
@@ -1526,307 +1612,234 @@ app.post('/api/tryon', async (req, res) => {
     const garmentDes = (garmentDescription || '').trim() || fallbackDescMap[category] || 'fashion item';
 
     // HF IDM-VTON и Fal FASHN поддерживают только одежду (верх/низ/платья).
-    // Для обуви и аксессуаров автоматически переключаемся на Gemini Image.
+    // Для обуви и аксессуаров используем исключительно Gemini Image (с retry по моделям).
     const isNonClothing = category === 'footwear' || category === 'accessories';
-    let effectiveProvider = provider;
-    if (isNonClothing && provider !== 'gemini') {
-      if (process.env.GEMINI_API_KEY) {
-        console.log(`[Try-On] Категория "${category}" не поддерживается ${provider}, автопереключение на Gemini Image.`);
-        effectiveProvider = 'gemini';
-      } else {
+    let chain;
+    if (isNonClothing) {
+      if (!getProviderKeyPresence('gemini')) {
         return res.status(400).json({
           ok: false,
-          error: `Категория «${category === 'footwear' ? 'Обувь' : 'Аксессуары'}» поддерживается через Gemini Image. Выберите Gemini или добавьте GEMINI_API_KEY в .env.`
+          error: `Категория «${category === 'footwear' ? 'Обувь' : 'Аксессуары'}» поддерживается через Gemini Image. Добавьте GEMINI_API_KEY в .env.`
         });
       }
+      chain = ['gemini'];
+    } else {
+      chain = buildProviderChain(provider, {
+        allowed: ['hf', 'gemini', 'fal'],
+        defaultOrder: ['hf', 'gemini', 'fal']
+      });
     }
+    console.log(`\n[Try-On Router] category=${category}, запрошен="${provider}", цепочка: ${chain.join(' → ')}`);
 
-    let imgBuffer = null;
-    let ext = 'jpg';
-    let usedModel = effectiveProvider;
+    const result = await runImageFailover({
+      label: 'Try-On',
+      chain,
+      runners: {
+        // 1. Hugging Face Space ZeroGPU (yisol/IDM-VTON)
+        hf: async () => {
+          const spaceBase = 'https://yisol-idm-vton.hf.space';
+          const token = process.env.HF_TOKEN.trim();
+          const authHeader = {
+            'Authorization': `Bearer ${token}`,
+            'X-HF-Authorization': `Bearer ${token}`
+          };
+          console.log(`[HF IDM-VTON] Запуск примерки (category=${category}, desc="${garmentDes}")...`);
 
-    // ---------------------------------------------------------
-    // ВАРИАНТ 1: Hugging Face Space ZeroGPU (yisol/IDM-VTON)
-    // ---------------------------------------------------------
-    if (effectiveProvider === 'hf') {
-      const hfToken = process.env.HF_TOKEN;
-      if (!hfToken) {
-        return res.status(400).json({
-          ok: false,
-          error: 'Не найден ключ HF_TOKEN в файле .env.'
-        });
-      }
-
-      const spaceBase = 'https://yisol-idm-vton.hf.space';
-      const token = hfToken.trim();
-      const authHeader = {
-        'Authorization': `Bearer ${token}`,
-        'X-HF-Authorization': `Bearer ${token}`
-      };
-      usedModel = 'HF Space (IDM-VTON)';
-      console.log(`\n[HF IDM-VTON] Запуск примерки (category=${category}, desc="${garmentDes}")...`);
-
-      // 0. Читаем /config для определения fn_index и api_prefix (Gradio 4/5)
-      let fnIndex = 2;
-      let apiPrefix = '/gradio_api';
-      const cfgRes = await httpsRequest(`${spaceBase}/config`, { method: 'GET', headers: authHeader });
-      if (cfgRes.ok) {
-        try {
-          const cfg = JSON.parse(cfgRes.buffer.toString('utf8'));
-          if (typeof cfg.api_prefix === 'string') {
-            apiPrefix = cfg.api_prefix;
-          } else {
-            apiPrefix = '';
+          let fnIndex = 2;
+          let apiPrefix = '/gradio_api';
+          const cfgRes = await httpsRequest(`${spaceBase}/config`, { method: 'GET', headers: authHeader, timeoutMs: 20000 });
+          if (cfgRes.ok) {
+            try {
+              const cfg = JSON.parse(cfgRes.buffer.toString('utf8'));
+              apiPrefix = typeof cfg.api_prefix === 'string' ? cfg.api_prefix : '';
+              const dep = (cfg.dependencies || []).find((d) => d.api_name === 'tryon');
+              if (dep && typeof dep.id === 'number') fnIndex = dep.id;
+            } catch {}
           }
-          const dep = (cfg.dependencies || []).find((d) => d.api_name === 'tryon');
-          if (dep && typeof dep.id === 'number') fnIndex = dep.id;
-        } catch {}
-      }
 
-      const modelExt = modelImg.mimeType.includes('png') ? 'png' : 'jpg';
-      const garmentExt = garmentImg.mimeType.includes('png') ? 'png' : 'jpg';
+          const modelExt = modelImg.mimeType.includes('png') ? 'png' : 'jpg';
+          const garmentExt = garmentImg.mimeType.includes('png') ? 'png' : 'jpg';
 
-      // 1. Загружаем модель и вещь в Space
-      const modelPath = await uploadToGradio(spaceBase, apiPrefix, authHeader, modelImg, `model.${modelExt}`);
-      const garmentPath = await uploadToGradio(spaceBase, apiPrefix, authHeader, garmentImg, `garment.${garmentExt}`);
+          const modelPath = await uploadToGradio(spaceBase, apiPrefix, authHeader, modelImg, `model.${modelExt}`);
+          const garmentPath = await uploadToGradio(spaceBase, apiPrefix, authHeader, garmentImg, `garment.${garmentExt}`);
 
-      // 2. Встаём в очередь Gradio
-      const sessionHash = 'vton_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
-      const modelFileData = { path: modelPath, meta: { _type: 'gradio.FileData' }, orig_name: `model.${modelExt}` };
-      const garmentFileData = { path: garmentPath, meta: { _type: 'gradio.FileData' }, orig_name: `garment.${garmentExt}` };
+          const sessionHash = 'vton_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+          const modelFileData = { path: modelPath, meta: { _type: 'gradio.FileData' }, orig_name: `model.${modelExt}` };
+          const garmentFileData = { path: garmentPath, meta: { _type: 'gradio.FileData' }, orig_name: `garment.${garmentExt}` };
 
-      const joinPayload = JSON.stringify({
-        data: [
-          { background: modelFileData, layers: [], composite: null },
-          garmentFileData,
-          garmentDes,
-          true,
-          false,
-          30,
-          42
-        ],
-        fn_index: fnIndex,
-        session_hash: sessionHash
-      });
+          const joinPayload = JSON.stringify({
+            data: [
+              { background: modelFileData, layers: [], composite: null },
+              garmentFileData,
+              garmentDes,
+              true,
+              false,
+              30,
+              42
+            ],
+            fn_index: fnIndex,
+            session_hash: sessionHash
+          });
 
-      const joinRes = await httpsRequest(`${spaceBase}${apiPrefix}/queue/join`, {
-        method: 'POST',
-        headers: {
-          ...authHeader,
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(joinPayload)
-        },
-        body: joinPayload
-      });
-
-      if (!joinRes.ok) {
-        const errText = joinRes.buffer.toString('utf8').slice(0, 300);
-        return res.status(joinRes.status).json({ ok: false, error: `HF IDM-VTON queue/join (${joinRes.status}): ${errText}` });
-      }
-
-      console.log(`[HF IDM-VTON] В очереди (prefix="${apiPrefix}", fn_index=${fnIndex}, session=${sessionHash}), ждём результат...`);
-
-      // 3. Читаем SSE-поток результата
-      const streamRes = await httpsRequest(`${spaceBase}${apiPrefix}/queue/data?session_hash=${encodeURIComponent(sessionHash)}`, {
-        method: 'GET',
-        headers: authHeader,
-        timeoutMs: 180000
-      });
-
-      const sseText = streamRes.buffer.toString('utf8');
-      let completedEvent = null;
-      for (const line of sseText.split(/\r?\n/)) {
-        if (!line.startsWith('data:')) continue;
-        try {
-          const msgObj = JSON.parse(line.slice(5).trim());
-          if (msgObj.msg === 'process_completed') completedEvent = msgObj;
-        } catch {}
-      }
-
-      if (!completedEvent) {
-        console.error('[HF IDM-VTON Raw SSE]:', sseText.slice(0, 600));
-        return res.status(500).json({ ok: false, error: `HF IDM-VTON не завершил задачу: ${sseText.slice(0, 250)}` });
-      }
-
-      if (!completedEvent.success) {
-        const errDetail = completedEvent?.output?.error || completedEvent?.title || JSON.stringify(completedEvent.output || completedEvent);
-        console.error('[HF IDM-VTON Error]:', errDetail);
-        return res.status(500).json({ ok: false, error: `HF IDM-VTON: ${errDetail}` });
-      }
-
-      const outObj = completedEvent?.output?.data?.[0];
-      const outUrl = outObj?.url || (outObj?.path ? `${spaceBase}${apiPrefix}/file=${outObj.path}` : null);
-      if (!outUrl) {
-        return res.status(500).json({ ok: false, error: 'Не удалось извлечь ссылку на результат из ответа HF IDM-VTON.' });
-      }
-
-      const dl = await httpsRequest(outUrl, { method: 'GET', headers: authHeader });
-      if (!dl.ok) throw new Error(`Не удалось скачать результат с HF IDM-VTON (${dl.status})`);
-      imgBuffer = dl.buffer;
-      ext = outUrl.toLowerCase().includes('.png') ? 'png' : 'jpg';
-    }
-
-    // ---------------------------------------------------------
-    // ВАРИАНТ 2: Fal.ai (FASHN Try-On v1.6)
-    // ---------------------------------------------------------
-    else if (effectiveProvider === 'fal') {
-      const falKey = process.env.FAL_KEY;
-      if (!falKey) {
-        return res.status(400).json({ ok: false, error: 'Не найден ключ FAL_KEY в файле .env.' });
-      }
-
-      const falCatMap = {
-        upper_body: 'tops',
-        lower_body: 'bottoms',
-        dresses: 'one-pieces'
-      };
-      const falCategory = falCatMap[category] || 'auto';
-      usedModel = 'Fal.ai / FASHN Try-On v1.6';
-      console.log(`\n[Fal.ai FASHN] Запуск примерки (category=${falCategory})...`);
-
-      const payloadStr = JSON.stringify({
-        model_image: modelImg.dataUrl,
-        garment_image: garmentImg.dataUrl,
-        category: falCategory,
-        mode: 'balanced'
-      });
-
-      const falRes = await httpsRequest('https://fal.run/fal-ai/fashn/tryon/v1.6', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Key ${falKey.trim()}`,
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payloadStr)
-        },
-        body: payloadStr
-      });
-
-      let parsed = {};
-      try {
-        parsed = JSON.parse(falRes.buffer.toString('utf8'));
-      } catch {
-        parsed = { detail: falRes.buffer.toString('utf8').slice(0, 300) };
-      }
-
-      if (!falRes.ok) {
-        const errMsg = parsed?.detail || parsed?.error || `HTTP ${falRes.status}`;
-        console.error('[Fal.ai FASHN Error]:', errMsg);
-        return res.status(falRes.status).json({ ok: false, error: `Fal.ai: ${typeof errMsg === 'string' ? errMsg : JSON.stringify(errMsg)}` });
-      }
-
-      const imageUrl = parsed?.images?.[0]?.url || parsed?.image?.url;
-      if (!imageUrl) {
-        return res.status(500).json({ ok: false, error: 'Fal.ai FASHN не вернул ссылку на изображение.' });
-      }
-
-      const dl = await httpsRequest(imageUrl, { method: 'GET' });
-      if (!dl.ok) throw new Error(`Не удалось скачать результат с Fal.ai (${dl.status})`);
-      imgBuffer = dl.buffer;
-      ext = imageUrl.toLowerCase().includes('.png') ? 'png' : 'jpg';
-    }
-
-    // ---------------------------------------------------------
-    // ВАРИАНТ 3: Google Gemini Image API (Nano Banana 2)
-    // ---------------------------------------------------------
-    else {
-      const geminiKey = process.env.GEMINI_API_KEY;
-      if (!geminiKey) {
-        return res.status(400).json({ ok: false, error: 'Не найден ключ GEMINI_API_KEY в файле .env.' });
-      }
-
-      const prompt = buildTryOnPrompt(category, garmentDes);
-      console.log('\n[Gemini Try-On] Отправка пары (модель + одежда)...');
-      console.log('[Prompt]:', prompt);
-
-      const modelsToTry = ['gemini-3.1-flash-image', 'gemini-2.5-flash-image'];
-      let geminiData = null;
-      let lastError = 'Ошибка ответа Gemini API';
-
-      for (const modelName of modelsToTry) {
-        usedModel = modelName;
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(geminiKey.trim())}`;
-
-        const payloadStr = JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { text: prompt },
-                { inlineData: { mimeType: modelImg.mimeType, data: modelImg.buffer.toString('base64') } },
-                { inlineData: { mimeType: garmentImg.mimeType, data: garmentImg.buffer.toString('base64') } }
-              ]
-            }
-          ],
-          generationConfig: {
-            responseModalities: ['IMAGE', 'TEXT'],
-            imageConfig: { aspectRatio: '3:4' }
+          const joinRes = await httpsRequest(`${spaceBase}${apiPrefix}/queue/join`, {
+            method: 'POST',
+            headers: {
+              ...authHeader,
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(joinPayload)
+            },
+            body: joinPayload,
+            timeoutMs: 30000
+          });
+          if (!joinRes.ok) {
+            const errText = joinRes.buffer.toString('utf8').slice(0, 260);
+            throw createProviderError(`HF IDM-VTON queue/join (${joinRes.status}): ${errText}`, joinRes.status, true);
           }
-        });
 
-        const apiResponse = await httpsRequest(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payloadStr)
-          },
-          body: payloadStr
-        });
+          console.log(`[HF IDM-VTON] В очереди (prefix="${apiPrefix}", fn_index=${fnIndex}, session=${sessionHash}), ждём результат...`);
 
-        let parsed = {};
-        try {
-          parsed = JSON.parse(apiResponse.buffer.toString('utf8'));
-        } catch {
-          parsed = { error: { message: apiResponse.buffer.toString('utf8').slice(0, 300) } };
-        }
+          const streamRes = await httpsRequest(`${spaceBase}${apiPrefix}/queue/data?session_hash=${encodeURIComponent(sessionHash)}`, {
+            method: 'GET',
+            headers: authHeader,
+            timeoutMs: 120000
+          });
 
-        if (apiResponse.ok) {
-          geminiData = parsed;
-          break;
-        }
+          const sseText = streamRes.buffer.toString('utf8');
+          let completedEvent = null;
+          for (const line of sseText.split(/\r?\n/)) {
+            if (!line.startsWith('data:')) continue;
+            try {
+              const msgObj = JSON.parse(line.slice(5).trim());
+              if (msgObj.msg === 'process_completed') completedEvent = msgObj;
+            } catch {}
+          }
 
-        lastError = parsed?.error?.message || `HTTP ${apiResponse.status}`;
-        console.warn(`[Gemini Try-On] Модель ${modelName} вернула ошибку: ${lastError}`);
-        if (apiResponse.status !== 404) {
-          return res.status(apiResponse.status).json({ ok: false, error: lastError });
+          if (!completedEvent) {
+            console.error('[HF IDM-VTON Raw SSE]:', sseText.slice(0, 400));
+            throw createProviderError(`HF IDM-VTON не завершил задачу: ${sseText.slice(0, 200)}`, 504, true);
+          }
+          if (!completedEvent.success) {
+            const errDetail = completedEvent?.output?.error || completedEvent?.title || JSON.stringify(completedEvent.output || completedEvent);
+            throw createProviderError(`HF IDM-VTON: ${errDetail}`, 502, true);
+          }
+
+          const outObj = completedEvent?.output?.data?.[0];
+          const outUrl = outObj?.url || (outObj?.path ? `${spaceBase}${apiPrefix}/file=${outObj.path}` : null);
+          if (!outUrl) {
+            throw createProviderError('Не удалось извлечь ссылку на результат из ответа HF IDM-VTON.', 502, true);
+          }
+
+          const dl = await httpsRequest(outUrl, { method: 'GET', headers: authHeader, timeoutMs: 45000 });
+          if (!dl.ok) throw createProviderError(`Не удалось скачать результат с HF IDM-VTON (${dl.status})`, dl.status, true);
+
+          return {
+            imgBuffer: dl.buffer,
+            ext: outUrl.toLowerCase().includes('.png') ? 'png' : 'jpg',
+            usedModel: 'HF Space (IDM-VTON)'
+          };
+        },
+
+        // 2. Fal.ai (FASHN Try-On v1.6)
+        fal: async () => {
+          const falKey = process.env.FAL_KEY.trim();
+          const falCatMap = {
+            upper_body: 'tops',
+            lower_body: 'bottoms',
+            dresses: 'one-pieces'
+          };
+          const falCategory = falCatMap[category] || 'auto';
+          console.log(`[Fal.ai FASHN] Запуск примерки (category=${falCategory})...`);
+
+          const payloadStr = JSON.stringify({
+            model_image: modelImg.dataUrl,
+            garment_image: garmentImg.dataUrl,
+            category: falCategory,
+            mode: 'balanced'
+          });
+
+          const falRes = await httpsRequest('https://fal.run/fal-ai/fashn/tryon/v1.6', {
+            method: 'POST',
+            headers: {
+              'Authorization': `Key ${falKey}`,
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payloadStr)
+            },
+            body: payloadStr,
+            timeoutMs: 90000
+          });
+
+          let parsed = {};
+          try {
+            parsed = JSON.parse(falRes.buffer.toString('utf8'));
+          } catch {
+            parsed = { detail: falRes.buffer.toString('utf8').slice(0, 300) };
+          }
+
+          if (!falRes.ok) {
+            const errMsg = parsed?.detail || parsed?.error || `HTTP ${falRes.status}`;
+            throw createProviderError(`Fal.ai: ${typeof errMsg === 'string' ? errMsg : JSON.stringify(errMsg)}`, falRes.status, true);
+          }
+
+          const imageUrl = parsed?.images?.[0]?.url || parsed?.image?.url;
+          if (!imageUrl) {
+            throw createProviderError('Fal.ai FASHN не вернул ссылку на изображение.', 502, true);
+          }
+
+          const dl = await httpsRequest(imageUrl, { method: 'GET', timeoutMs: 45000 });
+          if (!dl.ok) throw createProviderError(`Не удалось скачать результат с Fal.ai (${dl.status})`, dl.status, true);
+
+          return {
+            imgBuffer: dl.buffer,
+            ext: imageUrl.toLowerCase().includes('.png') ? 'png' : 'jpg',
+            usedModel: 'Fal.ai / FASHN Try-On v1.6'
+          };
+        },
+
+        // 3. Google Gemini Image API (Nano Banana 2)
+        gemini: async () => {
+          const prompt = buildTryOnPrompt(category, garmentDes);
+          console.log('[Gemini Try-On] Отправка пары (модель + вещь)...');
+          console.log('[Prompt]:', prompt);
+          return callGeminiImageWithRetry({
+            label: 'Gemini Try-On',
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: modelImg.mimeType, data: modelImg.buffer.toString('base64') } },
+              { inlineData: { mimeType: garmentImg.mimeType, data: garmentImg.buffer.toString('base64') } }
+            ],
+            aspectRatio: '3:4',
+            timeoutMs: 90000
+          });
         }
       }
-
-      if (!geminiData) {
-        return res.status(500).json({ ok: false, error: lastError });
-      }
-
-      const parts = geminiData?.candidates?.[0]?.content?.parts || [];
-      const imgPart = parts.find((p) => p.inlineData && p.inlineData.data);
-      if (!imgPart) {
-        const textReply = parts.map((p) => p.text).filter(Boolean).join(' ');
-        return res.status(500).json({ ok: false, error: textReply || 'Gemini не вернул изображение.' });
-      }
-
-      const outMime = imgPart.inlineData.mimeType || 'image/png';
-      ext = outMime.includes('jpeg') || outMime.includes('jpg') ? 'jpg' : 'png';
-      imgBuffer = Buffer.from(imgPart.inlineData.data, 'base64');
-    }
+    });
 
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const safeCat = ['upper_body', 'lower_body', 'dresses', 'footwear', 'accessories'].includes(category) ? category : 'garment';
-    const filename = `tryon_${safeCat}_${timestamp}.${ext}`;
+    const filename = `tryon_${safeCat}_${timestamp}.${result.ext}`;
     const savePath = path.join(LIBRARY_DIR, filename);
 
-    fs.writeFileSync(savePath, imgBuffer);
-    console.log(`[Library] Примерка сохранена (${usedModel}): ${savePath}`);
+    fs.writeFileSync(savePath, result.imgBuffer);
+    console.log(`[Library] Примерка сохранена (${result.usedModel}): ${savePath}`);
 
     res.json({
       ok: true,
       localUrl: `/library/${filename}`,
       filename,
-      model: usedModel
+      model: result.usedModel,
+      usedProvider: result.usedProvider,
+      fallbackTrace: result.fallbackTrace
     });
   } catch (err) {
     const causeCode = err?.cause?.code || '';
     const causeMsg = err?.cause?.message || '';
     const detail = [err.message, causeCode, causeMsg].filter(Boolean).join(' | ');
     console.error('[Try-On Server Error]:', detail);
-    res.status(500).json({ ok: false, error: detail });
+    res.status(err.status && err.status >= 400 && err.status < 600 ? err.status : 500).json({
+      ok: false,
+      error: detail,
+      fallbackTrace: err.fallbackTrace || []
+    });
   }
 });
 

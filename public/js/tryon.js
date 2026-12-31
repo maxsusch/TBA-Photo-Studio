@@ -176,7 +176,13 @@ export async function runVirtualTryOn() {
   const provider = document.getElementById('tryonProvider').value;
   const isNonClothing = tryonState.category === 'footwear' || tryonState.category === 'accessories';
   const effectiveProvider = isNonClothing ? 'gemini' : provider;
-  const providerLabel = effectiveProvider === 'hf' ? 'HF IDM-VTON' : (effectiveProvider === 'fal' ? 'Fal FASHN' : 'Gemini');
+  const labelMap = {
+    auto: 'Авто (failover)',
+    hf: 'HF IDM-VTON',
+    fal: 'Fal FASHN',
+    gemini: 'Gemini'
+  };
+  const providerLabel = labelMap[effectiveProvider] || effectiveProvider;
 
   try {
     btn.disabled = true;
@@ -214,8 +220,15 @@ export async function runVirtualTryOn() {
     dlBtn.download = data.filename;
     dlBtn.classList.remove('hidden');
     meta.textContent = data.filename;
-    statusPill.textContent = 'Готово — сохранено в library/';
-    showToast('Примерка готова и сохранена в library/');
+    const failedAttempts = (data.fallbackTrace || []).filter((t) => !t.skipped);
+    if (failedAttempts.length > 0) {
+      const skippedNames = failedAttempts.map((t) => t.provider.toUpperCase()).join(', ');
+      statusPill.textContent = `Готово: ${data.model} (failover после ${skippedNames})`;
+      showToast(`Примерка готова через ${data.usedProvider.toUpperCase()} (резерв)`);
+    } else {
+      statusPill.textContent = `Готово (${data.model}) — library/`;
+      showToast('Примерка готова и сохранена в library/');
+    }
     loadTryonLibrary();
   } catch (err) {
     console.error('[Try-On]', err);

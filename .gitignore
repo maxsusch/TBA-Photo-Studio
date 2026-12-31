@@ -11,6 +11,9 @@ node_modules/
 .DS_Store
 Thumbs.db
 
+# Локальный MCP-конфиг (может содержать API-ключи после заполнения)
+.agents/mcp_config.json
+
 # Локальные сгенерированные фото (убрать строку, если нужно хранить в Git)
 library/*.jpg
 library/*.jpeg

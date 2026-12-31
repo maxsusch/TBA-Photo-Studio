@@ -555,9 +555,10 @@
           <div class="text-xs">
             <label class="text-[10px] text-slate-400 block mb-1">Провайдер нейросети</label>
             <select id="ai-provider" class="w-full bg-studio-900 border border-indigo-500/40 rounded-lg px-2 py-1.5 text-xs text-indigo-200 focus:outline-none focus:border-indigo-400">
-              <option value="hf">Hugging Face (FLUX Kontext — бесплатный тест)</option>
-              <option value="fal">Fal.ai (FLUX Kontext Pro)</option>
-              <option value="gemini">Gemini Image (Nano Banana 2)</option>
+              <option value="auto">Авто-failover (HF → Gemini → Fal)</option>
+              <option value="hf">Hugging Face (FLUX Kontext — приоритет)</option>
+              <option value="gemini">Gemini Image (Nano Banana 2 — приоритет)</option>
+              <option value="fal">Fal.ai (FLUX Kontext Pro — приоритет)</option>
             </select>
           </div>
 

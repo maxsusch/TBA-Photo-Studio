@@ -1210,7 +1210,13 @@ export async function reviveModelWithFal(onRevived) {
   const spinner = document.getElementById('reviveSpinner');
   const btnText = document.getElementById('reviveBtnText');
   const provider = document.getElementById('ai-provider').value;
-  const providerLabel = provider === 'hf' ? 'Hugging Face' : (provider === 'fal' ? 'Fal.ai' : 'Gemini');
+  const labelMap = {
+    auto: 'Авто (failover)',
+    hf: 'Hugging Face',
+    fal: 'Fal.ai',
+    gemini: 'Gemini'
+  };
+  const providerLabel = labelMap[provider] || provider;
 
   try {
     btn.disabled = true;
@@ -1282,6 +1288,13 @@ export async function reviveModelWithFal(onRevived) {
     document.getElementById('reviveBeforeImg').src = imageDataUrl;
     document.getElementById('reviveAfterImg').src = data.localUrl;
     document.getElementById('reviveFilenameBadge').textContent = `library/${data.filename}`;
+    const subtitle = document.getElementById('reviveModalSubtitle');
+    if (subtitle) {
+      const failedAttempts = (data.fallbackTrace || []).filter((t) => !t.skipped);
+      subtitle.textContent = failedAttempts.length > 0
+        ? `Сохранено в library/ · ${data.model} (failover после ${failedAttempts.map((t) => t.provider.toUpperCase()).join(', ')})`
+        : `Автоматически сохранено в library/ · ${data.model}`;
+    }
     document.getElementById('reviveDownloadLink').href = data.localUrl;
     document.getElementById('reviveDownloadLink').download = data.filename;
     setLastRevivedModel({ url: data.localUrl, filename: data.filename });

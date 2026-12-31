@@ -301,9 +301,10 @@
         <div class="space-y-1.5">
           <label for="tryonProvider" class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block">Провайдер примерки</label>
           <select id="tryonProvider" class="w-full bg-studio-900 border border-indigo-500/40 rounded-lg px-2.5 py-2 text-xs text-indigo-200 focus:outline-none focus:border-indigo-400">
-            <option value="hf">Hugging Face (IDM-VTON — бесплатно)</option>
-            <option value="fal">Fal.ai (FASHN Try-On v1.6)</option>
-            <option value="gemini">Gemini Image (Nano Banana 2)</option>
+            <option value="auto">Авто-failover (HF → Gemini → Fal)</option>
+            <option value="hf">Hugging Face (IDM-VTON — приоритет)</option>
+            <option value="gemini">Gemini Image (Nano Banana 2 — приоритет)</option>
+            <option value="fal">Fal.ai (FASHN Try-On v1.6 — приоритет)</option>
           </select>
         </div>
 
