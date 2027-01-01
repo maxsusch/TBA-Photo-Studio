@@ -175,12 +175,13 @@ export async function runVirtualTryOn() {
 
   const provider = document.getElementById('tryonProvider').value;
   const isNonClothing = tryonState.category === 'footwear' || tryonState.category === 'accessories';
-  const effectiveProvider = isNonClothing ? 'gemini' : provider;
+  const effectiveProvider = (isNonClothing && provider !== 'openai') ? 'gemini' : provider;
   const labelMap = {
     auto: 'Авто (failover)',
     hf: 'HF IDM-VTON',
     fal: 'Fal FASHN',
-    gemini: 'Gemini'
+    gemini: 'Gemini',
+    openai: 'GPT Image 2'
   };
   const providerLabel = labelMap[effectiveProvider] || effectiveProvider;
 
@@ -228,6 +229,10 @@ export async function runVirtualTryOn() {
     } else {
       statusPill.textContent = `Готово (${data.model}) — library/`;
       showToast('Примерка готова и сохранена в library/');
+    }
+    if (data.openaiUsage) {
+      const opt = document.getElementById('openaiTryonOption');
+      if (opt) opt.textContent = `GPT Image 2 (тест: ${data.openaiUsage.used}/${data.openaiUsage.limit})`;
     }
     loadTryonLibrary();
   } catch (err) {

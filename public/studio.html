@@ -277,7 +277,7 @@
             </button>
           </div>
           <p id="categoryProviderHint" class="hidden text-[10px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/25 rounded-lg px-2.5 py-1.5">
-            Для обуви и аксессуаров автоматически используется Gemini Image (IDM-VTON / FASHN работают только с одеждой).
+            Для обуви и аксессуаров используется Gemini Image или выбранный вручную GPT Image 2 (IDM-VTON / FASHN работают только с одеждой).
           </p>
         </div>
 
@@ -305,6 +305,7 @@
             <option value="hf">Hugging Face (IDM-VTON — приоритет)</option>
             <option value="gemini">Gemini Image (Nano Banana 2 — приоритет)</option>
             <option value="fal">Fal.ai (FASHN Try-On v1.6 — приоритет)</option>
+            <option value="openai" id="openaiTryonOption">GPT Image 2 (тест — ручной)</option>
           </select>
         </div>
 

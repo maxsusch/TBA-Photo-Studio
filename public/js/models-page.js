@@ -407,8 +407,17 @@ async function checkLocalServer() {
     if (data.hasHfToken) activeKeys.push('HF');
     if (data.hasFalKey) activeKeys.push('Fal');
     if (data.hasGeminiKey) activeKeys.push('Gemini');
+    if (data.hasOpenaiKey) activeKeys.push('GPT');
     if (data.hasCloudflare) activeKeys.push('CF');
     txt.textContent = activeKeys.length ? `Сервер OK (${activeKeys.join(' / ')})` : 'Сервер OK (нет ключей)';
+
+    const opt = document.getElementById('openaiReviveOption');
+    if (opt && data.openaiUsage) {
+      const modelLabel = data.openaiModel || 'GPT Image 2';
+      opt.textContent = data.hasOpenaiKey
+        ? `${modelLabel} (тест: ${data.openaiUsage.used}/${data.openaiUsage.limit})`
+        : `${modelLabel} (нет ключа в .env)`;
+    }
 
     if (data.hasBaseBodyGlb) {
       loadRealGlbModel(data.baseBodyUrl, 'base_body.glb');

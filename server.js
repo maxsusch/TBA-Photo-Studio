@@ -107,6 +107,7 @@ const ASSETS_DIR = path.join(PUBLIC_DIR, 'assets');
 const LIBRARY_DIR = path.join(__dirname, 'library');
 const CONFIG_DIR = path.join(__dirname, 'config');
 const LIGHTING_FILE = path.join(CONFIG_DIR, 'lighting.json');
+const OPENAI_USAGE_FILE = path.join(CONFIG_DIR, 'openai_usage.json');
 
 // Автоматически создаем нужные папки, если их ещё нет
 [PUBLIC_DIR, ASSETS_DIR, LIBRARY_DIR, CONFIG_DIR].forEach((dir) => {
@@ -337,6 +338,35 @@ function describeLightingForPrompt(cfgInput) {
 app.use(express.static(PUBLIC_DIR));
 app.use('/library', express.static(LIBRARY_DIR));
 
+function readOpenaiUsage() {
+  const limit = Math.max(1, parseInt(process.env.OPENAI_IMAGE_LIMIT, 10) || 10);
+  try {
+    if (fs.existsSync(OPENAI_USAGE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(OPENAI_USAGE_FILE, 'utf8'));
+      return {
+        used: Math.max(0, parseInt(parsed.used, 10) || 0),
+        limit,
+        history: Array.isArray(parsed.history) ? parsed.history.slice(-30) : []
+      };
+    }
+  } catch {}
+  return { used: 0, limit, history: [] };
+}
+
+function recordOpenaiUsage({ endpoint, model, size, quality }) {
+  const current = readOpenaiUsage();
+  const next = {
+    used: current.used + 1,
+    limit: current.limit,
+    history: [
+      ...current.history,
+      { at: new Date().toISOString(), endpoint, model, size, quality }
+    ].slice(-30)
+  };
+  fs.writeFileSync(OPENAI_USAGE_FILE, JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
+
 /**
  * Проверка статуса сервера, ключей API и наличия 3D-модели base_body.glb
  */
@@ -346,11 +376,15 @@ app.get('/api/status', (req, res) => {
     process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_ACCOUNT_ID.trim().length > 5 &&
     process.env.CLOUDFLARE_API_TOKEN && process.env.CLOUDFLARE_API_TOKEN.trim().length > 5
   );
+  const usage = readOpenaiUsage();
   res.json({
     ok: true,
     hasHfToken: Boolean(process.env.HF_TOKEN && process.env.HF_TOKEN.trim().length > 5),
     hasFalKey: Boolean(process.env.FAL_KEY && process.env.FAL_KEY.trim().length > 5),
     hasGeminiKey: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 5),
+    hasOpenaiKey: Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim().length > 5),
+    openaiUsage: { used: usage.used, limit: usage.limit },
+    openaiModel: (process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2').trim(),
     hasCloudflare,
     hasBaseBodyGlb: fs.existsSync(baseBodyPath),
     baseBodyUrl: '/assets/base_body.glb'
@@ -1065,7 +1099,116 @@ function getProviderKeyPresence(providerId) {
   if (providerId === 'hf') return Boolean(process.env.HF_TOKEN && process.env.HF_TOKEN.trim().length > 5);
   if (providerId === 'fal') return Boolean(process.env.FAL_KEY && process.env.FAL_KEY.trim().length > 5);
   if (providerId === 'gemini') return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 5);
+  if (providerId === 'openai') return Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim().length > 5);
   return false;
+}
+
+/**
+ * Вызов OpenAI-совместимого Images Edits API (GPT Image 2) через HTTP/1.1 multipart/form-data
+ * Строго ручной режим: НЕ включается в auto-failover и защищён локальным лимитом запросов.
+ */
+async function callOpenaiImageEdit({ label, images, prompt, size = '768x1024', quality = 'medium', endpointName = '/api/revive' }) {
+  const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+  if (!apiKey) {
+    throw createProviderError('Не найден ключ OPENAI_API_KEY в файле .env.', 400, false);
+  }
+
+  const usage = readOpenaiUsage();
+  if (usage.used >= usage.limit) {
+    throw createProviderError(`Лимит тестовых запросов GPT Image 2 исчерпан (${usage.used}/${usage.limit}).`, 429, false);
+  }
+
+  const baseUrl = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
+  const modelName = (process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2').trim();
+  const endpoint = `${baseUrl}/images/edits`;
+
+  const boundary = '----StudioOpenAiBoundary' + Date.now().toString(16) + Math.random().toString(16).slice(2);
+  const chunks = [];
+  const pushField = (name, value) => {
+    chunks.push(Buffer.from(
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="${name}"\r\n\r\n` +
+      `${value}\r\n`
+    ));
+  };
+
+  pushField('model', modelName);
+  pushField('prompt', prompt);
+  pushField('size', size);
+  pushField('quality', quality);
+  pushField('n', '1');
+
+  const fieldName = images.length > 1 ? 'image[]' : 'image';
+  images.forEach((img, idx) => {
+    const ext = img.mimeType?.includes('png') ? 'png' : (img.mimeType?.includes('webp') ? 'webp' : 'jpg');
+    const mime = img.mimeType || 'image/jpeg';
+    chunks.push(Buffer.from(
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="${fieldName}"; filename="input_${idx + 1}.${ext}"\r\n` +
+      `Content-Type: ${mime}\r\n\r\n`
+    ));
+    chunks.push(img.buffer);
+    chunks.push(Buffer.from('\r\n'));
+  });
+  chunks.push(Buffer.from(`--${boundary}--\r\n`));
+
+  const multipartBody = Buffer.concat(chunks);
+  console.log(`[${label} / GPT Image 2] Запрос ${usage.used + 1}/${usage.limit} -> ${endpoint} (model=${modelName}, size=${size}, quality=${quality})`);
+
+  const apiRes = await httpsRequest(endpoint, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': `multipart/form-data; boundary=${boundary}`,
+      'Content-Length': multipartBody.length
+    },
+    body: multipartBody,
+    timeoutMs: 120000
+  });
+
+  let parsed = {};
+  try {
+    parsed = JSON.parse(apiRes.buffer.toString('utf8'));
+  } catch {
+    parsed = { error: { message: apiRes.buffer.toString('utf8').slice(0, 300) } };
+  }
+
+  if (!apiRes.ok) {
+    const errMsg = parsed?.error?.message || parsed?.message || parsed?.detail || `HTTP ${apiRes.status}`;
+    throw createProviderError(`GPT Image 2: ${typeof errMsg === 'string' ? errMsg : JSON.stringify(errMsg)}`, apiRes.status, false);
+  }
+
+  const item = parsed?.data?.[0];
+  let imgBuffer = null;
+  let ext = 'png';
+
+  if (item?.b64_json) {
+    imgBuffer = Buffer.from(item.b64_json, 'base64');
+    // Простая проверка сигнатуры JPEG/PNG
+    if (imgBuffer[0] === 0xff && imgBuffer[1] === 0xd8) ext = 'jpg';
+    else if (imgBuffer[0] === 0x52 && imgBuffer[1] === 0x49) ext = 'webp';
+    else ext = 'png';
+  } else if (item?.url) {
+    const dl = await httpsRequest(item.url, { method: 'GET', timeoutMs: 45000 });
+    if (!dl.ok) {
+      throw createProviderError(`Не удалось скачать результат GPT Image 2 (${dl.status})`, dl.status, false);
+    }
+    imgBuffer = dl.buffer;
+    const lowerUrl = item.url.toLowerCase();
+    ext = lowerUrl.includes('.jpg') || lowerUrl.includes('.jpeg') ? 'jpg' : (lowerUrl.includes('.webp') ? 'webp' : 'png');
+  } else {
+    throw createProviderError('GPT Image 2 не вернул изображение (ни b64_json, ни url).', 502, false);
+  }
+
+  const updated = recordOpenaiUsage({ endpoint: endpointName, model: modelName, size, quality });
+  console.log(`[GPT Image 2] Успешно! Использовано запросов: ${updated.used}/${updated.limit}`);
+
+  return {
+    imgBuffer,
+    ext,
+    usedModel: `${modelName} (${updated.used}/${updated.limit})`,
+    openaiUsage: { used: updated.used, limit: updated.limit }
+  };
 }
 
 /**
@@ -1235,15 +1378,19 @@ app.post('/api/revive', async (req, res) => {
       }
     }
 
-    const chain = buildProviderChain(provider, {
-      allowed: ['hf', 'gemini', 'fal'],
-      defaultOrder: ['hf', 'gemini', 'fal']
-    });
+    const isManualOpenai = provider === 'openai';
+    const chain = isManualOpenai
+      ? ['openai']
+      : buildProviderChain(provider, {
+          allowed: ['hf', 'gemini', 'fal'],
+          defaultOrder: ['hf', 'gemini', 'fal']
+        });
     console.log(`\n[Revive Router] Цепочка (запрошен="${provider}"): ${chain.join(' → ')}`);
 
     const result = await runImageFailover({
       label: 'Revive',
       chain,
+      allowFallback: !isManualOpenai,
       runners: {
         // 1. Hugging Face Space ZeroGPU (FLUX.1-Kontext-Dev)
         hf: async () => {
@@ -1434,6 +1581,19 @@ app.post('/api/revive', async (req, res) => {
             aspectRatio: '3:4',
             timeoutMs: 90000
           });
+        },
+
+        // 4. OpenAI-совместимый GPT Image 2 (строго ручной режим с лимитом 10 запросов)
+        openai: async () => {
+          console.log('[Prompt]:', finalPrompt);
+          return callOpenaiImageEdit({
+            label: 'Revive',
+            images: [{ buffer: imgInputBuf, mimeType: inputMimeType }],
+            prompt: finalPrompt,
+            size: '768x1024',
+            quality: 'medium',
+            endpointName: '/api/revive'
+          });
         }
       }
     });
@@ -1452,6 +1612,7 @@ app.post('/api/revive', async (req, res) => {
       model: result.usedModel,
       usedProvider: result.usedProvider,
       fallbackTrace: result.fallbackTrace,
+      openaiUsage: result.openaiUsage || null,
       prompt: finalPrompt
     });
   } catch (err) {
@@ -1612,14 +1773,17 @@ app.post('/api/tryon', async (req, res) => {
     const garmentDes = (garmentDescription || '').trim() || fallbackDescMap[category] || 'fashion item';
 
     // HF IDM-VTON и Fal FASHN поддерживают только одежду (верх/низ/платья).
-    // Для обуви и аксессуаров используем исключительно Gemini Image (с retry по моделям).
+    // Для обуви и аксессуаров используем Gemini Image (или явно выбранный GPT Image 2).
     const isNonClothing = category === 'footwear' || category === 'accessories';
+    const isManualOpenai = provider === 'openai';
     let chain;
-    if (isNonClothing) {
+    if (isManualOpenai) {
+      chain = ['openai'];
+    } else if (isNonClothing) {
       if (!getProviderKeyPresence('gemini')) {
         return res.status(400).json({
           ok: false,
-          error: `Категория «${category === 'footwear' ? 'Обувь' : 'Аксессуары'}» поддерживается через Gemini Image. Добавьте GEMINI_API_KEY в .env.`
+          error: `Категория «${category === 'footwear' ? 'Обувь' : 'Аксессуары'}» поддерживается через Gemini Image или GPT Image 2. Добавьте ключ в .env.`
         });
       }
       chain = ['gemini'];
@@ -1634,6 +1798,7 @@ app.post('/api/tryon', async (req, res) => {
     const result = await runImageFailover({
       label: 'Try-On',
       chain,
+      allowFallback: !isManualOpenai,
       runners: {
         // 1. Hugging Face Space ZeroGPU (yisol/IDM-VTON)
         hf: async () => {
@@ -1810,6 +1975,20 @@ app.post('/api/tryon', async (req, res) => {
             aspectRatio: '3:4',
             timeoutMs: 90000
           });
+        },
+
+        // 4. OpenAI-совместимый GPT Image 2 (строго ручной режим с лимитом 10 запросов, все 5 категорий)
+        openai: async () => {
+          const prompt = buildTryOnPrompt(category, garmentDes);
+          console.log('[Prompt]:', prompt);
+          return callOpenaiImageEdit({
+            label: 'Try-On',
+            images: [modelImg, garmentImg],
+            prompt,
+            size: '768x1024',
+            quality: 'medium',
+            endpointName: '/api/tryon'
+          });
         }
       }
     });
@@ -1828,7 +2007,8 @@ app.post('/api/tryon', async (req, res) => {
       filename,
       model: result.usedModel,
       usedProvider: result.usedProvider,
-      fallbackTrace: result.fallbackTrace
+      fallbackTrace: result.fallbackTrace,
+      openaiUsage: result.openaiUsage || null
     });
   } catch (err) {
     const causeCode = err?.cause?.code || '';

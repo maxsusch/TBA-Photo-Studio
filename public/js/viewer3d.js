@@ -1214,7 +1214,8 @@ export async function reviveModelWithFal(onRevived) {
     auto: 'Авто (failover)',
     hf: 'Hugging Face',
     fal: 'Fal.ai',
-    gemini: 'Gemini'
+    gemini: 'Gemini',
+    openai: 'GPT Image 2'
   };
   const providerLabel = labelMap[provider] || provider;
 
@@ -1297,6 +1298,10 @@ export async function reviveModelWithFal(onRevived) {
     }
     document.getElementById('reviveDownloadLink').href = data.localUrl;
     document.getElementById('reviveDownloadLink').download = data.filename;
+    if (data.openaiUsage) {
+      const opt = document.getElementById('openaiReviveOption');
+      if (opt) opt.textContent = `GPT Image 2 (тест: ${data.openaiUsage.used}/${data.openaiUsage.limit})`;
+    }
     setLastRevivedModel({ url: data.localUrl, filename: data.filename });
     if (typeof onRevived === 'function') onRevived(data);
 
